@@ -8,10 +8,23 @@ import { areaLabel, errMsg, hhmm, hm, modeLabel } from './lib'
 // inline recall box; `deletable` rows get a two-click delete (first click arms
 // "CONFIRM?", which disarms itself after 4 s) — never a dialog. Counted rows
 // offer QUIZ ME (step 4); a stored quiz shows inline under the row, collapsible.
-export default function SessionList({ sessions = [], minChars = 60, onChange }) {
+// `pending` = yesterday's ended sessions still missing a recall. Yesterday
+// stays open on the server until they're written (or it's two days old), so
+// adding the note here still counts them toward yesterday.
+export default function SessionList({ sessions = [], pending = [], minChars = 60, onChange }) {
+  const pendingBlock = pending.length > 0 && (
+    <div className="tv2-pending">
+      <div className="tv2-h">YESTERDAY · WAITING FOR A RECALL <span className="s-muted">· {pending.length}</span></div>
+      <p className="tv2-note warn">Write these today and they still count for yesterday. After today they're filed as uncounted.</p>
+      <ul className="tv2-slist">
+        {pending.map((s) => <SessionRow key={s.id} s={s} minChars={minChars} onChange={onChange} />)}
+      </ul>
+    </div>
+  )
   if (!sessions.length) {
     return (
       <section className="s-card tv2-sessions" id="todays-sessions" aria-label="Today's sessions">
+        {pendingBlock}
         <div className="tv2-h">TODAY’S SESSIONS</div>
         <p className="tv2-note">Nothing logged yet. Pick an area and a mode above and start the clock.</p>
       </section>
@@ -19,6 +32,7 @@ export default function SessionList({ sessions = [], minChars = 60, onChange }) 
   }
   return (
     <section className="s-card tv2-sessions" id="todays-sessions" aria-label="Today's sessions">
+      {pendingBlock}
       <div className="tv2-h">TODAY’S SESSIONS <span className="s-muted">· {sessions.length}</span></div>
       <ul className="tv2-slist">
         {sessions.map((s) => <SessionRow key={s.id} s={s} minChars={minChars} onChange={onChange} />)}

@@ -1446,3 +1446,15 @@ Session 1 wasn't mine. A quiz on it failed with 503 and it wasn't changed.
 - Migration 028 remaps anything already logged: research→project, ml_theory/ml_systems→ml_depth, core_cs→other (sessions, checkpoints, mistakes); weekly_targets reseeded. Tested on a copy of the real DB first, then applied to the local real DB on restart (schema 28).
 - The local real DB already had this week's OLD placeholder checkpoints (seeded when the Week tab was opened). They were untouched (open, no notes), so I retitled them to the new placeholders and deleted the duplicate ML-depth one via the API.
 - Tests updated for the new areas (placeholder count 5→3, project target 16h). Suite: 203 passed. Build + lint clean.
+
+## 2026-12-03 — Pre-merge bug review (Sonnet 5.5, high effort — owner request) and fixes
+Reviewer found 3 important + 4 minor defects (no boot/migration failures; migrations 023–028 applied cleanly to a production-shaped DB). Fixed:
+1. **Duplicate idle pauses under concurrent polls** (verified: 3 parallel /api/today → 3 pause rows; resume left the session paused; overlapping pauses double-subtracted). Fix: a process-wide `_SESSION_LOCK` around reconcile/pause/resume (single uvicorn process on Render), a commit before the locked read so it sees other requests' writes, working-time math now subtracts the UNION of pause intervals, and resume closes every open pause. Reviewer's race repro re-run: 10/10 trials → exactly 1 pause row.
+2. **Yesterday closed under a still-running session / before its recall** (streak hit and never recomputed). Fix: `_day_pending` — catch-up leaves yesterday open while a session dated yesterday is open or ended without a recall; it closes anyway once two days old. `/api/today` re-runs catch-up while yesterday is unclosed. Reviewer's midnight repro: day no longer closed under the session.
+3. **No UI for yesterday's uncounted sessions.** `/api/today` now returns `pending_recall`; Today shows "YESTERDAY · WAITING FOR A RECALL" above today's sessions with the same add-recall flow. Verified in browser on the copy: seeded a 45-min ML-depth session yesterday without recall → shown → recall added → yesterday closed with it counted (3/3 sessions).
+4. Migrations are now atomic per file (BEGIN … version row … COMMIT), so a crash mid-file can't boot-loop on "duplicate column".
+5. Concurrent first `/api/week` seeding no longer 500s (IntegrityError caught).
+6. `?start=` outside 2000–2100 → 422 instead of 500.
+7. Today's `load()` has a sequence guard so a stale poll can't overwrite newer state. (The close-dialog "streak N+1" note is moot: that text is hidden once the day is closed.)
+Not changed (noted): sessions crossing midnight count toward their start date; checkpoint edits after a filed review aren't locked (REOPEN exists).
+Tests added: overlapping-pause union, resume closes all, yesterday-pending lifecycle, out-of-range week, atomic migration. Suite: 208 passed. Build + lint clean.

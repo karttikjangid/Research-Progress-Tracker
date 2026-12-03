@@ -63,9 +63,13 @@ def migrate(engine):
             v = int(f.name.split("_", 1)[0])
             if v <= current:
                 continue
-            conn.executescript(f.read_text())
-            conn.execute("INSERT INTO schema_version (version) VALUES (?)", (v,))
-            conn.commit()
+            # One transaction per file, version row included: a crash mid-file
+            # rolls the whole file back instead of leaving it half-applied
+            # (which would boot-loop on "duplicate column"). SQLite DDL is
+            # transactional; trigger bodies' BEGIN…END are unaffected.
+            conn.executescript(f"BEGIN;\n{f.read_text()}\n;\n"
+                               f"INSERT INTO schema_version (version) VALUES ({v});\n"
+                               "COMMIT;")
             log.info("migration %s applied", f.name)
     finally:
         conn.close()

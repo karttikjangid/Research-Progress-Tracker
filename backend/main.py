@@ -12,6 +12,7 @@ import os
 import random
 import re
 import tempfile
+import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -112,6 +113,19 @@ def _daily_maintenance():
     _catch_up()
 
 
+def _day_pending(s, date: str) -> bool:
+    """Yesterday stays open while its work is unfinished: a session dated that
+    day is still open, or an ended session still lacks its recall. The day is
+    closed anyway once it is two or more days old, so a forgotten note can't
+    hold the streak open forever (pre-merge review finding #2)."""
+    if date < _shift(today(), -1):
+        return False
+    rows = s.query(WorkSession).filter(WorkSession.date == date,
+                                       WorkSession.area.isnot(None)).all()
+    return any(not w.ended_at or (not w.aborted and not (w.recall or "").strip())
+               for w in rows)
+
+
 _LAST_CATCH_UP = None  # date of the last catch-up run in this process
 
 
@@ -136,7 +150,7 @@ def _catch_up():
                 dates.add(d.isoformat())
                 d += dt.timedelta(days=1)
         for date in sorted(dates):
-            if date < today() and not s.get(DayLog, date):
+            if date < today() and not s.get(DayLog, date) and not _day_pending(s, date):
                 clean = _clean_day(s, date)
                 sv = _streak_values(s, date, clean["clean"])
                 line = _close_line(s, date, sv, clean) + " [late]"
@@ -947,6 +961,13 @@ def _pauses_by_session(s, ids) -> dict[int, list[SessionPause]]:
     return out
 
 
+# One lock for every read-check-write on sessions/pauses. The app runs as a
+# single uvicorn process, and sync endpoints run in a threadpool, so without
+# this two concurrent polls (focus + visibilitychange) could each insert an
+# idle pause for the same session (pre-merge review finding #1, 2026-12-03).
+_SESSION_LOCK = threading.RLock()
+
+
 def _open_pause(pauses):
     return next((p for p in reversed(pauses) if p.resumed_at is None), None)
 
@@ -955,11 +976,21 @@ def _compute_working_seconds(sess: WorkSession, pauses, now: dt.datetime) -> flo
     start = _parse(sess.started_at)
     end = _parse(sess.ended_at) if sess.ended_at else now
     total = (end - start).total_seconds()
-    for p in pauses:
-        ps = max(_parse(p.paused_at), start)
-        pe = min(_parse(p.resumed_at) if p.resumed_at else end, end)
-        if pe > ps:
-            total -= (pe - ps).total_seconds()
+    spans = sorted((max(_parse(p.paused_at), start),
+                    min(_parse(p.resumed_at) if p.resumed_at else end, end))
+                   for p in pauses)
+    cur_s = cur_e = None  # merge overlaps so no paused second is subtracted twice
+    for ps, pe in spans:
+        if pe <= ps:
+            continue
+        if cur_e is not None and ps <= cur_e:
+            cur_e = max(cur_e, pe)
+            continue
+        if cur_e is not None:
+            total -= (cur_e - cur_s).total_seconds()
+        cur_s, cur_e = ps, pe
+    if cur_e is not None:
+        total -= (cur_e - cur_s).total_seconds()
     return max(0.0, total)
 
 
@@ -1026,6 +1057,12 @@ def _reconcile_sessions(s):
          its pause time (NOT aborted — its working time is real and it can
          still be counted by adding a recall). Running work sessions never
          need the 6h sweep: the idle rule caps them at 95 min past check-in."""
+    with _SESSION_LOCK:
+        s.commit()  # end any earlier read snapshot so we see other requests' writes
+        _reconcile_locked(s)
+
+
+def _reconcile_locked(s):
     now = _now()
     for sess in s.query(WorkSession).filter(WorkSession.ended_at == "").all():
         pauses = _pauses_of(s, sess.id)
@@ -1285,6 +1322,12 @@ def start_session(body: SessionStart, s=Depends(db)):
 
 @app.post("/api/sessions/{sid}/pause")
 def pause_session(sid: int, s=Depends(db)):
+    with _SESSION_LOCK:
+        s.commit()
+        return _pause_locked(s, sid)
+
+
+def _pause_locked(s, sid: int):
     sess = _load_session(s, sid)
     pauses = _pauses_of(s, sid)
     if sess.ended_at:
@@ -1301,11 +1344,15 @@ def resume_session(sid: int, s=Depends(db)):
     sess = _load_session(s, sid)
     if sess.ended_at:
         raise HTTPException(409, "session already ended")
-    op = _open_pause(_pauses_of(s, sid))
-    if not op:
-        raise HTTPException(409, "session is not paused")
-    op.resumed_at = _ts(_now())
-    s.commit()
+    with _SESSION_LOCK:
+        s.commit()
+        open_ps = [p for p in _pauses_of(s, sid) if p.resumed_at is None]
+        if not open_ps:
+            raise HTTPException(409, "session is not paused")
+        stamp = _ts(_now())
+        for p in open_ps:  # defensive: never leave a stray open pause behind
+            p.resumed_at = stamp
+        s.commit()
     return _view(s, sess)
 
 
@@ -2424,17 +2471,21 @@ def _norm_date(v: str | None, field: str) -> str | None:
     if v is None:
         return None
     try:
-        return dt.date.fromisoformat(v).isoformat()
+        d = dt.date.fromisoformat(v)
     except ValueError:
         raise HTTPException(422, f"{field} must be YYYY-MM-DD")
+    if not 2000 <= d.year <= 2100:
+        raise HTTPException(422, f"{field} must be between 2000 and 2100")
+    return d.isoformat()
 
 
 @app.get("/api/today")
 def today_view(s=Depends(db)):
     """One payload for the whole Today screen."""
     global _LAST_CATCH_UP
-    if _LAST_CATCH_UP != today():  # server left running past midnight
-        _catch_up()
+    yday = _shift(today(), -1)
+    if _LAST_CATCH_UP != today() or not s.get(DayLog, yday):
+        _catch_up()  # past midnight, or yesterday waited on a recall note
         _LAST_CATCH_UP = today()
     _reconcile_sessions(s)
     date, now = today(), _now()
@@ -2443,6 +2494,13 @@ def today_view(s=Depends(db)):
     open_ = s.query(WorkSession).filter(WorkSession.ended_at == "").first()
     pauses = _pauses_by_session(s, [w.id for w in rows] + ([open_.id] if open_ else []))
     views = [_session_view(w, pauses[w.id], now) for w in rows]
+    # Yesterday's ended sessions still missing a recall: the day stays open
+    # (see _day_pending) so writing the note today still counts them.
+    pend = [w for w in s.query(WorkSession).filter(
+                WorkSession.date == yday, WorkSession.area.isnot(None),
+                WorkSession.ended_at != "", WorkSession.aborted.is_(False)).all()
+            if not (w.recall or "").strip()] if not s.get(DayLog, yday) else []
+    pend_pauses = _pauses_by_session(s, [w.id for w in pend])
     targets = _targets(s)
     by_area = {a: {"label": AREA_LABELS[a], "minutes": 0.0,
                    "target_minutes": round(targets[a] * 60 / 7, 1)} for a in AREAS}
@@ -2456,6 +2514,7 @@ def today_view(s=Depends(db)):
         "date": date, **_iso(date), "week_start": _week_start(date),
         "current": _session_view(open_, pauses[open_.id], now) if open_ else None,
         "sessions": views,
+        "pending_recall": [_session_view(w, pend_pauses[w.id], now) for w in pend],
         "by_area": by_area,
         "total_minutes": round(sum(a["minutes"] for a in by_area.values()), 2),
         "target_total_minutes": round(sum(targets.values()) * 60 / 7, 1),
@@ -2498,7 +2557,10 @@ def _maybe_seed_checkpoints(s, ws: str):
             s.add(Checkpoint(week_start=ws, area=area, title=title, status="open",
                              note="", created_at=stamp))
     s.add(AppSetting(key=key, value=_ts(_now())))
-    s.commit()
+    try:
+        s.commit()
+    except IntegrityError:  # a concurrent request seeded first
+        s.rollback()
 
 
 def _week_core(s, ws: str, grid: dict | None = None) -> dict:

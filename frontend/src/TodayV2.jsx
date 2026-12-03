@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { get } from './api'
 import { shortDate } from './format'
 import TimerCard from './components/today/TimerCard'
@@ -19,9 +19,15 @@ export default function TodayV2({ closed, onStreakChange, refreshToken = 0 }) {
   const [fetchedAt, setFetchedAt] = useState(0)
   const [err, setErr] = useState('')
 
-  const load = useCallback(() => get('/api/today')
-    .then((d) => { setData(d); setFetchedAt(Date.now()); setErr('') })
-    .catch((e) => setErr(errMsg(e))), [])
+  // Sequence guard: a slow 15-s poll that resolves after a PAUSE/END refetch
+  // must not overwrite the newer state with the older one.
+  const seq = useRef(0)
+  const load = useCallback(() => {
+    const n = ++seq.current
+    return get('/api/today')
+      .then((d) => { if (n !== seq.current) return; setData(d); setFetchedAt(Date.now()); setErr('') })
+      .catch((e) => { if (n === seq.current) setErr(errMsg(e)) })
+  }, [])
   const refresh = useCallback(() => { load(); onStreakChange?.() }, [load, onStreakChange])
 
   // refreshToken: bumped by App when the close-of-day dialog changed state
@@ -78,7 +84,7 @@ export default function TodayV2({ closed, onStreakChange, refreshToken = 0 }) {
       </div>
 
       <div className={`tv2-lower${data.reviews_due > 0 ? ' with-reviews' : ''}`}>
-        <SessionList sessions={data.sessions} minChars={data.idle?.min_recall_chars} onChange={refresh} />
+        <SessionList sessions={data.sessions} pending={data.pending_recall || []} minChars={data.idle?.min_recall_chars} onChange={refresh} />
         {data.reviews_due > 0 && (
           <div id="learning-reviews" className="tv2-reviews">
             <ReviewCenter onChange={refresh} />

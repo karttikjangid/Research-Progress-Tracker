@@ -627,3 +627,107 @@ def test_review_opens_saturday_and_can_be_reopened(client, app):
     assert client.delete(f"/api/week/review/{ws}").status_code == 200
     assert client.get(f"/api/week?start={ws}").json()["review"]["done"] is False
     assert client.delete(f"/api/week/review/{ws}").status_code == 404
+
+
+# ---------- pre-merge review fixes (2026-12-03) ----------
+
+def test_overlapping_pauses_are_not_double_subtracted(client, app):
+    """Two overlapping pause rows (e.g. from a race) must subtract the union."""
+    import main
+    from db import SessionLocal, SessionPause, WorkSession
+    s = SessionLocal()
+    w = WorkSession(date="2026-12-01", kind="work", area="dsa", mode="learn",
+                    planned_minutes=0, started_at="2026-12-01T09:00:00+00:00",
+                    ended_at="2026-12-01T10:30:00+00:00", aborted=False,
+                    abort_trigger="", notes="")
+    s.add(w); s.commit()
+    ps = [SessionPause(session_id=w.id, reason="idle", paused_at="2026-12-01T10:00:00+00:00",
+                       resumed_at="2026-12-01T10:10:00+00:00"),
+          SessionPause(session_id=w.id, reason="idle", paused_at="2026-12-01T10:00:00+00:00",
+                       resumed_at="2026-12-01T10:10:00+00:00"),
+          SessionPause(session_id=w.id, reason="manual", paused_at="2026-12-01T10:05:00+00:00",
+                       resumed_at="2026-12-01T10:15:00+00:00")]
+    secs = main._compute_working_seconds(w, ps, None)
+    s.close()
+    assert secs == 75 * 60          # 90 min − union(10:00–10:15)
+
+
+def test_resume_closes_every_open_pause(client, app):
+    from db import SessionLocal, SessionPause
+    at_time(app, T("09:00"))
+    sid = client.post("/api/sessions/start", json={"area": "dsa", "mode": "learn"}).json()["id"]
+    at_time(app, T("09:20"))
+    client.post(f"/api/sessions/{sid}/pause")
+    s = SessionLocal()   # simulate a stray duplicate open pause
+    s.add(SessionPause(session_id=sid, reason="idle", paused_at=T("09:21")))
+    s.commit()
+    at_time(app, T("09:30"))
+    r = client.post(f"/api/sessions/{sid}/resume")
+    assert r.status_code == 200 and r.json()["paused"] is False
+    assert s.query(SessionPause).filter(SessionPause.session_id == sid,
+                                        SessionPause.resumed_at.is_(None)).count() == 0
+    s.close()
+
+
+def test_yesterday_stays_open_while_work_is_pending(client, app):
+    """A session still running (or missing its recall) keeps yesterday open, so
+    finishing it after midnight still counts; two days later it closes anyway."""
+    from db import SessionLocal, DayLog
+    work_session(client, app, "2026-11-30", minutes=60)          # tracker started
+    at_time(app, "2026-12-01T22:30:00+00:00")
+    sid = client.post("/api/sessions/start", json={"area": "dsa", "mode": "learn"}).json()["id"]
+    at_time(app, "2026-12-02T00:10:00+00:00")                   # past midnight, still working
+    t = client.get("/api/today").json()
+    s = SessionLocal()
+    assert s.get(DayLog, "2026-12-01") is None                   # not closed under the session
+    assert t["current"]["id"] == sid
+    at_time(app, "2026-12-02T00:30:00+00:00")
+    client.post(f"/api/sessions/{sid}/end", json={})              # ended, no recall yet
+    t = client.get("/api/today").json()
+    assert [p["id"] for p in t["pending_recall"]] == [sid]       # shown for a late recall
+    assert s.get(DayLog, "2026-12-01") is None
+    client.post(f"/api/sessions/{sid}/recall", json={"recall": RECALL})
+    t = client.get("/api/today").json()
+    s.expire_all()
+    row = s.get(DayLog, "2026-12-01")
+    assert row is not None and "1h 30m counted" in row.summary_line  # idle rule caps at 90 min
+    assert "clean day" in row.summary_line
+    assert t["pending_recall"] == []
+    # a recall that never comes: closed anyway once two days old
+    at_time(app, "2026-12-03T09:00:00+00:00")
+    sid2 = client.post("/api/sessions/start", json={"area": "dsa", "mode": "learn"}).json()["id"]
+    at_time(app, "2026-12-03T09:30:00+00:00")
+    client.post(f"/api/sessions/{sid2}/end", json={})
+    at_time(app, "2026-12-05T09:00:00+00:00")
+    client.get("/api/today")
+    s.expire_all()
+    assert s.get(DayLog, "2026-12-03") is not None
+    s.close()
+
+
+def test_week_start_out_of_range_is_422(client, app):
+    at_time(app, T("12:00"))
+    assert client.get("/api/week?start=0001-01-01").status_code == 422
+    assert client.get("/api/week?start=9999-12-31").status_code == 422
+
+
+def test_migration_file_is_atomic(tmp_path):
+    """A failing migration leaves no partial schema and no version row."""
+    import infra
+    from sqlalchemy import create_engine
+    mig = tmp_path / "migs"; mig.mkdir()
+    (mig / "001_ok.sql").write_text("CREATE TABLE a (x INT);")
+    (mig / "002_bad.sql").write_text("ALTER TABLE a ADD COLUMN y INT;\nTHIS IS NOT SQL;")
+    db = tmp_path / "t.db"
+    old = infra.MIGRATIONS
+    infra.MIGRATIONS = mig
+    try:
+        try:
+            infra.migrate(create_engine(f"sqlite:///{db}"))
+        except sqlite3.Error:
+            pass
+    finally:
+        infra.MIGRATIONS = old
+    c = sqlite3.connect(db)
+    assert [r[0] for r in c.execute("select version from schema_version")] == [1]
+    assert [r[1] for r in c.execute("pragma table_info(a)")] == ["x"]   # y rolled back

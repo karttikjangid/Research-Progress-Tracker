@@ -192,3 +192,6 @@
   .tv2-sline { grid-template-columns: 1fr 1fr 1fr; }
   .tv2-timer-body { padding: 16px; }
 }
+
+/* yesterday's sessions still waiting for a recall (pre-merge review fix) */
+.tv2-pending { margin-bottom: 18px; padding-bottom: 14px; border-bottom: 1px dashed rgba(60, 50, 30, .35); }
