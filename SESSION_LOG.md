@@ -1254,3 +1254,112 @@ harmless, and Ultra returned clean verdicts without it. Tests: 156 passed.
 - Backups of both settings files before the edit: scratchpad `settings.local.json.bak`, `user-settings.json.bak`.
 - Verified .gitignore already covers .env, data/, *.db, logs/, backups/, public_log.md.
 - REDESIGN_PLAN.md updated: branch `redesign/time-tracker`, subagents in worktrees, commit per verified step, no push without owner OK.
+
+## 2026-12-03 — Step 1 backend (time tracker + learning habits)
+
+Spec: REDESIGN_PLAN.md ("Data and backend changes", "Habits", clean day). Backend
+only; frontend untouched. Additive schema; every pre-existing endpoint still works.
+
+**Schema (migrations 023–026, applied at import of db.py):**
+- 023 `sessions` + `area`, `mode`, `cold_attempt` ('' default), `recall` ('' default),
+  `last_checkin_at`. Old rows keep area/mode NULL ("unassigned"). `planned_minutes` stays
+  NOT NULL in SQLite; new sessions (`kind="work"`) write 0.
+- 024 `session_pauses(id, session_id FK ON DELETE CASCADE, paused_at, resumed_at NULL,
+  reason CHECK manual|idle)`.
+- 025 `weekly_targets(area PK, hours)` seeded dsa 14 / research 15 / ml_theory 8 /
+  core_cs 5 / ml_systems 4 (INSERT OR IGNORE).
+- 026 `checkpoints`, `week_reviews`, `mistakes`.
+- Models: `SessionPause`, `WeeklyTarget`, `Checkpoint` (status validated), `WeekReview`,
+  `Mistake`; `WorkSession` gains the columns + `@validates` on area/mode.
+
+**Decisions (and why):**
+- Working time = (end_or_now − start) − Σ pauses, server-side; `actual_minutes` stores working
+  minutes on end (equals wall-clock for legacy sessions with no pauses, so old semantics hold).
+- Idle anchor = max(started_at, last_checkin_at, latest resume). The brief said "check-in, else
+  last resume, else start"; taking the max is the same thing when they're ordered and correct
+  when a resume follows a check-in (a resume is an explicit "I'm here").
+- Idle rule applied lazily by `_reconcile_sessions` on every session read/mutation, `/api/today`,
+  `/api/week`, `/api/streak/today`, day close, and startup. Strictly "older than 95 min" → pause
+  backdated to anchor+90.
+- Ending a paused session ends the work at the pause time (ended_at = paused_at; the open pause
+  is closed at its own paused_at, zero length). Zero-length/open pauses don't count as
+  "interrupting" for the deep-block habit.
+- `kind="work"` sessions are exempt from the 6 h started_at sweep (that would kill a real day of
+  work with a lunch break); the idle rule caps running time instead. A work session left PAUSED
+  > 6 h is auto-ended at its pause time, NOT aborted (`abort_trigger="auto_end_paused"`), so its
+  real working time can still be counted with a recall. Legacy kinds keep the 6 h abort sweep.
+- Recall rule: ≥ 60 stripped characters (picked over "≥3 lines": a paragraph shouldn't fail and
+  "a\nb\nc" shouldn't pass). Only after end (409 while running); editable. `POST …/end` also
+  accepts `recall` so the UI can do end+recall in one call.
+- Counted = ended AND area set AND recall non-empty AND not aborted. Active = recall mode, or
+  practice WITH a cold attempt (practice without one is passive).
+- Added `POST /api/sessions/{id}/cold-attempt` (running only — a cold attempt written after the
+  session isn't cold). Small, not in the brief; the Practice box may be filled after Start.
+- Delete rule: allowed iff the session is NOT counted (running / no recall / legacy) OR has < 5
+  working minutes. Counted sessions of real length are history.
+- Habits: recall_notes ignores aborted (auto-closed legacy) sessions; deep_block counts running
+  sessions too so it can tick live. reviews_clear is computed HISTORICALLY per date (due_date ≤ d
+  and either still due or graded on a later local date) — for today it equals the existing due
+  count; for past days in the week grid it's the truth instead of today's queue.
+- Clean day = ≥1 counted session AND recall_notes AND reviews_clear AND deep_block. Grace logic
+  untouched (`_streak_values(s, date, streak_day)` now takes the clean flag). No past day_log row
+  is recomputed. `day_log.timer_honored` still populated (derived, or the legacy body override).
+- `_catch_up` now also closes past dates that only had work sessions (with the new UI a day may
+  have nothing else).
+- Close line: leads with "Xh YYm counted (n/m sessions)"; gated/simple parts only when present;
+  "verbal MISSED" removed (recording optional); appends "· clean day" or "· not clean: …".
+- `GET /api/week` previously returned week.yaml (no frontend caller). It now serves the Week
+  screen; the yaml moved to `GET /api/week/plan` (get_theme uses it).
+- Checkpoint placeholders are seeded once per current week (app_setting marker
+  `checkpoints_seeded:<week>`, so deleting all doesn't re-seed) and NOT while the previous week's
+  review gate is closed — otherwise the gate would be bypassed by editing placeholders.
+- Max 3 checkpoints per area per week (plan: "1–3 per area"). Week review is an upsert (notes
+  editable; completed_at keeps the first stamp); 409 lists open checkpoints.
+- `habit_pct` is null for a week with no sessions at all (pre-tracker weeks would read ~33% from
+  the vacuously-met review habit).
+- Mistake category is free text, normalised lower-case, default "other".
+
+**Endpoints:** GET /api/today; GET /api/week?start=; GET /api/week/plan; GET /api/targets;
+PUT /api/targets/{area}; POST /api/sessions/start (extended; 409 body has `open_session`);
+POST /api/sessions/{id}/pause|resume|checkin|recall|cold-attempt|end; DELETE /api/sessions/{id};
+GET /api/sessions/current (now the full view); POST/PATCH/DELETE /api/checkpoints[/{id}];
+POST /api/week/review; POST/GET/DELETE /api/mistakes[/{id}]. /api/streak/today now reports the
+four clean-day conditions.
+
+**Existing tests changed (old streak rule → new):**
+- test_spaced_repetition: `test_streak_day_truth_table` → `test_old_conditions_no_longer_decide_streak`;
+  `test_overdue_boundary_is_strictly_greater_than_two_days` → `test_any_due_review_now_breaks_clean_day`;
+  grace/longest/idempotent tests now make clean days with a real counted session (`close_clean`)
+  instead of `timer_honored: true`.
+- test_sessions_tastelog: `test_met_struggle_timer_sets_timer_honored_and_streak` — timer_honored
+  still stored True, streak now 0 (legacy timer isn't a counted session).
+- test_timezone: `test_iso_week_grace_resets_across_week_boundary` — Saturday is made clean with a
+  real session; `test_overdue_uses_local_dates_at_boundary` — asserts the reviews_clear condition
+  instead of the ">2 days overdue" comment/override.
+- conftest: added `RECALL`, `at_time`, `work_session`, `close_clean` helpers.
+
+**New tests:** backend/tests/test_time_tracker.py (31): pause math, multiple pauses, end while
+paused, ended-session 409s, idle backdating, closed-tab lazy recovery, check-in resets idle clock,
+late check-in 409 + resume restarts clock, 6 h paused auto-end, start-409 open session, start
+validation, cold-attempt window, recall-gated counting, end+recall, delete rule, habits, historical
+reviews_clear, clean-day truth table (each condition failing alone), close_day + grace, streak/today,
+catch-up of session-only day, Today payload, week aggregation/pace/active share (practice without
+cold = passive), targets, placeholder seeding idempotency, checkpoint CRUD, review gate, mistakes,
+week.yaml move, legacy struggle timer, migrations on a pre-023 DB.
+
+**Test output:** `cd backend && ../.venv/bin/python -m pytest tests/ -q` → `187 passed` (156 prior).
+
+**Smoke test** (isolated copy, port 8010, GATEKEEPER_STATE=scratchpad/state): restart applied
+023–026 on the real-shaped DB (schema_version 22 → 26, targets seeded). Curled /api/today, start,
+second start (409 + open_session), pause, check-in while paused (409), resume, end, recall,
+/api/week (5 placeholders seeded, pace numbers), checkpoint PATCH, review (409 listing open
+checkpoints), mistakes, targets, streak/today, delete; plus 200s from every legacy GET
+(/api/tasks, history, streak, theme, week/plan, roadmap, habits, reviews/due). Smoke rows
+(session/mistake) deleted afterwards; the seeded checkpoints remain in the copy only.
+
+**Not changed, flagged for the owner:** a day with NO activity is never closed (pre-existing), so
+it doesn't break the streak — the streak only sees days that have a day_log row.
+
+## 2026-12-03 — Step 1 review (orchestrator)
+- Reviewed the backend agent's diff; full suite green; walked a session lifecycle by curl on the isolated copy (start → 409 with open_session → pause → checkin-while-paused 409 → resume → end → recall <60 chars 422 → recall ok → counted → delete).
+- Fixed the gap the agent flagged: days with zero activity were never closed, so skipping a day didn't touch the streak. `_catch_up` now closes every calendar day from the first area-tagged work session up to yesterday; an empty day is non-clean (spends grace, then breaks the streak). Pre-tracker days are untouched (no retroactive rewrite). `/api/today` also runs catch-up once per date so a server left running past midnight still closes yesterday. Test: `test_empty_days_after_tracker_start_close_as_not_clean`. Suite: 188 passed.

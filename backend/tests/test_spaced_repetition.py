@@ -8,7 +8,7 @@ import json
 
 import pytest
 
-from conftest import ANSWER, ARTIFACT, freeze, gated
+from conftest import ANSWER, ARTIFACT, close_clean, freeze, gated, work_session
 
 
 # ---------- helpers ----------
@@ -175,53 +175,53 @@ def test_due_count_in_tasks_and_ping_line(client, mock_llm):
     assert "1 reviews due" in line and "streak" in line
 
 
-# ---------- streak: truth table (each condition failing independently) ----------
+# ---------- streak: rule changed 2026-12-03 (clean day) ----------
+# The streak-day rule is now the clean-day rule (counted session + recall notes
+# + review queue clear + deep block); its full truth table lives in
+# test_time_tracker.py. These two tests pin that the OLD conditions no longer
+# decide the streak on their own.
 
-def test_streak_day_truth_table(app):
+def test_old_conditions_no_longer_decide_streak(app, client):
     import main
-    from db import Review, SessionLocal, Task
+    from db import SessionLocal, Task
+    # a failed_final gated task on a day that is otherwise clean → still clean
+    d = "2026-07-16"
     s = SessionLocal()
-    good = "2026-07-15"
-    # all three conditions satisfied → streak-day
-    assert main._streak_values(s, good, True)["streak_day"] is True
-    # (1) timer not honored, nothing else wrong → not a streak-day
-    assert main._streak_values(s, good, False)["streak_day"] is False
-    # (2) a gated task ended failed_final on that day (isolated on its own date)
-    d2 = "2026-07-16"
-    t = Task(date=d2, title="x", type="gated")
+    t = Task(date=d, title="x", type="gated")
     s.add(t)
     s.commit()
     t.status = "failed_once"
     t.status = "failed_final"
     s.commit()
-    assert main._streak_values(s, d2, True)["streak_day"] is False
-    assert main._streak_values(s, good, True)["streak_day"] is True  # other days unaffected
-    # (3) a review overdue by >2 days is a global debt → breaks the streak-day
-    s.add(Review(source_task_id=1, due_date="2026-07-10",
-                 fsrs_card_state="{}", status="due"))  # cutoff for 07-15 is 07-13
-    s.commit()
-    assert main._streak_values(s, good, True)["streak_day"] is False
-    s.close()  # the >2-day boundary is asserted in the dedicated boundary test
+    s.close()
+    work_session(client, app, d, minutes=55)
+    s = SessionLocal()
+    assert main._clean_day(s, d)["clean"] is True
+    # and timer_honored no longer matters: _streak_values takes the clean flag
+    assert main._streak_values(s, d, True)["streak_day"] is True
+    assert main._streak_values(s, d, False)["streak_day"] is False
+    s.close()
 
 
-def test_overdue_boundary_is_strictly_greater_than_two_days(app):
+def test_any_due_review_now_breaks_clean_day(app, client):
+    """Was: only a review overdue by MORE than 2 days broke the streak. Now the
+    review queue must be clear (due count == 0) on that day."""
     import main
     from db import Review, SessionLocal
+    work_session(client, app, "2026-07-15", minutes=55)
     s = SessionLocal()
-    s.add(Review(source_task_id=1, due_date="2026-07-13",
-                 fsrs_card_state="{}", status="due"))
+    assert main._clean_day(s, "2026-07-15")["clean"] is True
+    s.add(Review(source_task_id=1, due_date="2026-07-15",
+                 fsrs_card_state="{}", status="due"))   # due today, not overdue
     s.commit()
-    # close 07-15: cutoff 07-13; due 07-13 is NOT < 07-13 → still a streak-day
-    assert main._streak_values(s, "2026-07-15", True)["streak_day"] is True
-    # close 07-16: cutoff 07-14; due 07-13 < 07-14 → overdue >2d → breaks
-    assert main._streak_values(s, "2026-07-16", True)["streak_day"] is False
+    assert main._clean_day(s, "2026-07-15")["clean"] is False
     s.close()
 
 
 # ---------- streak: grace token (per ISO week) ----------
 
-def _close(client, timer):
-    return client.post("/api/day/close", json={"timer_honored": timer}).json()
+def _close(client, app, clean):
+    return close_clean(client, app, clean)
 
 
 def _daylog(app, date):
@@ -236,23 +236,23 @@ def _daylog(app, date):
 def test_grace_consumed_once_per_week_resets_next_week_breaks_on_second_miss(app, client):
     # ISO week A = 2026-07-13(Mon)…07-19; week B starts 2026-07-20(Mon).
     freeze(app, "2026-07-13")
-    assert _close(client, True)["current_streak"] == 1
+    assert _close(client, app, True)["current_streak"] == 1
 
     freeze(app, "2026-07-14")  # first miss of week A → grace consumed, streak survives
-    r = _close(client, False)
+    r = _close(client, app, False)
     assert r["current_streak"] == 1
     assert _daylog(app, "2026-07-14")[1] is True   # grace_used
 
     freeze(app, "2026-07-15")  # second miss same week → break
-    r = _close(client, False)
+    r = _close(client, app, False)
     assert r["current_streak"] == 0
     assert _daylog(app, "2026-07-15")[1] is False  # not a grace day — a break
 
     freeze(app, "2026-07-20")  # new ISO week, honored → rebuild
-    assert _close(client, True)["current_streak"] == 1
+    assert _close(client, app, True)["current_streak"] == 1
 
     freeze(app, "2026-07-21")  # fresh weekly grace token available again
-    r = _close(client, False)
+    r = _close(client, app, False)
     assert r["current_streak"] == 1
     assert _daylog(app, "2026-07-21")[1] is True
 
@@ -260,12 +260,12 @@ def test_grace_consumed_once_per_week_resets_next_week_breaks_on_second_miss(app
 def test_longest_streak_is_high_water_mark(app, client):
     for i, d in enumerate(["2026-07-13", "2026-07-14", "2026-07-15"]):
         freeze(app, d)
-        _close(client, True)
+        _close(client, app, True)
     assert _daylog(app, "2026-07-15")[2:] == (3, 3)  # current, longest
     freeze(app, "2026-07-16")  # timer miss #1 this week → grace, survives at 3
-    _close(client, False)
+    _close(client, app, False)
     freeze(app, "2026-07-17")  # miss #2 → break to 0, longest stays 3
-    _close(client, False)
+    _close(client, app, False)
     assert _daylog(app, "2026-07-17")[2:] == (0, 3)
     assert client.get("/api/streak").json() == {
         "current_streak": 0, "longest_streak": 3, "closed_today": True}
@@ -273,7 +273,7 @@ def test_longest_streak_is_high_water_mark(app, client):
 
 def test_day_close_idempotent_with_streak_and_timer_persisted(app, client):
     freeze(app, "2026-07-13")
-    r1 = _close(client, False)   # non-streak (timer), first miss → grace
+    r1 = _close(client, app, False)   # non-streak (timer), first miss → grace
     r2 = client.post("/api/day/close").json()   # bare re-close: timer must persist
     assert r2["already_closed"] is True
     assert r2["current_streak"] == r1["current_streak"]

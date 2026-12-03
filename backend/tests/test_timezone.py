@@ -6,7 +6,7 @@ overdue, ISO-week grace, auto-close and backup naming all use the LOCAL date.
 """
 import datetime as dt
 
-from conftest import ANSWER, ARTIFACT, gated
+from conftest import ANSWER, ARTIFACT, RECALL, gated
 
 UTC = dt.timezone.utc
 
@@ -74,17 +74,26 @@ def test_overdue_uses_local_dates_at_boundary(client, app, monkeypatch):
                  fsrs_card_state="{}", status="due"))
     s.commit()
     s.close()
-    # timer honored + no failed_final, but a review >2 days overdue → not a streak day
-    out = client.post("/api/day/close", json={"timer_honored": True}).json()
-    assert out["current_streak"] == 0        # broken by the overdue debt, computed on local dates
+    # a review due on a LOCAL date ≤ today → review queue not clear (2026-12-03
+    # clean-day rule; was ">2 days overdue") → not a streak day
+    out = client.post("/api/day/close").json()
+    assert out["current_streak"] == 0
+    rc = next(c for c in out["conditions"] if c["key"] == "reviews_clear")
+    assert rc["met"] is False and rc["detail"] == "1 due"
 
 
 def test_iso_week_grace_resets_across_week_boundary(client, app, monkeypatch):
     # Sat 2026-07-11 honored → streak 1; Sun 07-12 miss → grace (week 28);
     # Mon 07-13 miss → NEW ISO week → fresh grace token, streak survives (not 0).
     assert dt.date(2026, 7, 12).isocalendar()[1] != dt.date(2026, 7, 13).isocalendar()[1]
+    # Sat: a clean day (2026-12-03 rule) — a 60-min counted work session.
+    _freeze(app, monkeypatch, dt.datetime(2026, 7, 11, 4, 0, tzinfo=UTC))   # 09:30 IST
+    sid = client.post("/api/sessions/start",
+                      json={"area": "dsa", "mode": "learn"}).json()["id"]
+    _freeze(app, monkeypatch, dt.datetime(2026, 7, 11, 5, 0, tzinfo=UTC))   # 10:30 IST
+    client.post(f"/api/sessions/{sid}/end", json={"recall": RECALL})
     _freeze(app, monkeypatch, dt.datetime(2026, 7, 11, 6, 30, tzinfo=UTC))  # noon IST Sat
-    a = client.post("/api/day/close", json={"timer_honored": True}).json()
+    a = client.post("/api/day/close").json()
     assert a["current_streak"] == 1
     _freeze(app, monkeypatch, dt.datetime(2026, 7, 12, 18, 0, tzinfo=UTC))  # 23:30 IST Sun
     b = client.post("/api/day/close", json={"timer_honored": False}).json()

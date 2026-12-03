@@ -102,3 +102,47 @@ def freeze(app, date_str, hour=12):
     app.today = lambda: date_str
     app._now = lambda: when
     app.clock.now_utc = lambda: when
+
+
+# ---------- time-tracker helpers (2026-12-03 redesign) ----------
+
+RECALL = ("Two pointers on a sorted array: move the side whose sum overshoots; "
+          "proved it never skips the answer pair.")
+
+
+def at_time(app, iso):
+    """Freeze 'now' to an exact instant, e.g. '2026-07-13T09:00:00+00:00'.
+    today() is the instant's own calendar date (tests pick UTC hours that sit
+    on the same IST date)."""
+    when = dt.datetime.fromisoformat(iso)
+    app._now = lambda: when
+    app.clock.now_utc = lambda: when
+    app.today = lambda: when.date().isoformat()
+    return when
+
+
+def work_session(client, app, date, minutes=60, *, area="dsa", mode="learn",
+                 recall=RECALL, start="09:00", cold_attempt=None):
+    """Run a full uninterrupted work session on `date` and end it (with a
+    recall unless recall=None). Leaves the clock at the session's end."""
+    t0 = at_time(app, f"{date}T{start}:00+00:00")
+    body = {"area": area, "mode": mode}
+    if cold_attempt:
+        body["cold_attempt"] = cold_attempt
+    r = client.post("/api/sessions/start", json=body)
+    assert r.status_code == 201, r.text
+    sid = r.json()["id"]
+    at_time(app, (t0 + dt.timedelta(minutes=minutes)).isoformat())
+    r = client.post(f"/api/sessions/{sid}/end", json={"recall": recall} if recall else {})
+    assert r.status_code == 200, r.text
+    return sid
+
+
+def close_clean(client, app, clean: bool):
+    """Close the (frozen) current day, first making it a clean day if asked.
+    A non-clean day is simply one with no counted session."""
+    date = app.today()
+    if clean:
+        work_session(client, app, date, minutes=60)
+        at_time(app, f"{date}T15:00:00+00:00")
+    return client.post("/api/day/close").json()

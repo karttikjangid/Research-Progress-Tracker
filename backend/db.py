@@ -43,7 +43,13 @@ def _pragmas(conn, _rec):
 MAX_GATED_PER_DAY = 3
 MAX_ATTEMPTS = 2  # one retry per day
 MAX_REVIEWS = 3   # spaced-repetition reviews per source task, then retire
-SESSION_KINDS = ("struggle_timer", "training_arm", "eval_arm", "decode", "verbal_prep")
+SESSION_KINDS = ("struggle_timer", "training_arm", "eval_arm", "decode", "verbal_prep",
+                 "work")
+# Time-tracker redesign (2026-12-03): new-style sessions are kind="work" and
+# carry an area + mode. Legacy kinds keep their planned_minutes contract.
+AREAS = ("dsa", "research", "ml_theory", "core_cs", "ml_systems")
+MODES = ("learn", "practice", "recall")
+CHECKPOINT_STATUSES = ("open", "done", "partial", "missed")
 SESSION_MAX_HOURS = 6  # an open session older than this is auto-aborted
 ARMS = ("training", "eval", "none")  # tastelog attribution targets
 # RECALL remediation tasks (spawned when a review is self-graded 'forgot') are
@@ -335,12 +341,95 @@ class WorkSession(Base):
     # make a live session invisible. Nullable: not every session kind is
     # tied to a specific task.
     task_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # time-tracker redesign (migration 023). area NULL = legacy/unassigned.
+    area: Mapped[str | None] = mapped_column(String, nullable=True)
+    mode: Mapped[str | None] = mapped_column(String, nullable=True)
+    cold_attempt: Mapped[str] = mapped_column(Text, default="")
+    recall: Mapped[str] = mapped_column(Text, default="")
+    last_checkin_at: Mapped[str | None] = mapped_column(String, nullable=True)
+
+    @validates("area")
+    def _v_area(self, _k, new):
+        if new is not None and new not in AREAS:
+            raise IllegalTransition(f"invalid area {new!r}")
+        return new
+
+    @validates("mode")
+    def _v_mode(self, _k, new):
+        if new is not None and new not in MODES:
+            raise IllegalTransition(f"invalid mode {new!r}")
+        return new
 
     def as_dict(self):
         return {c: getattr(self, c) for c in
                 ("id", "date", "kind", "planned_minutes", "actual_minutes",
                  "started_at", "ended_at", "aborted", "abort_trigger", "notes",
-                 "task_id")}
+                 "task_id", "area", "mode", "cold_attempt", "recall",
+                 "last_checkin_at")}
+
+
+class SessionPause(Base):
+    """One pause inside a session (migration 024). resumed_at NULL = open."""
+    __tablename__ = "session_pauses"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    session_id: Mapped[int] = mapped_column(Integer, index=True)
+    paused_at: Mapped[str] = mapped_column(String)
+    resumed_at: Mapped[str | None] = mapped_column(String, nullable=True)
+    reason: Mapped[str] = mapped_column(String, default="manual")  # manual | idle
+
+    def as_dict(self):
+        return {"paused_at": self.paused_at, "resumed_at": self.resumed_at,
+                "reason": self.reason}
+
+
+class WeeklyTarget(Base):
+    __tablename__ = "weekly_targets"
+    area: Mapped[str] = mapped_column(String, primary_key=True)
+    hours: Mapped[float] = mapped_column(Float)
+
+
+class Checkpoint(Base):
+    """A weekly goal (1-3 per area). area NULL = cross-area."""
+    __tablename__ = "checkpoints"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    week_start: Mapped[str] = mapped_column(String, index=True)
+    area: Mapped[str | None] = mapped_column(String, nullable=True)
+    title: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String, default="open")
+    note: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[str] = mapped_column(String)
+
+    @validates("status")
+    def _v_cp_status(self, _k, new):
+        if new not in CHECKPOINT_STATUSES:
+            raise IllegalTransition(f"invalid checkpoint status {new!r}")
+        return new
+
+    def as_dict(self):
+        return {c: getattr(self, c) for c in
+                ("id", "week_start", "area", "title", "status", "note", "created_at")}
+
+
+class WeekReview(Base):
+    __tablename__ = "week_reviews"
+    week_start: Mapped[str] = mapped_column(String, primary_key=True)
+    completed_at: Mapped[str] = mapped_column(String)
+    notes: Mapped[str] = mapped_column(Text)
+
+
+class Mistake(Base):
+    __tablename__ = "mistakes"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    date: Mapped[str] = mapped_column(String, index=True)
+    area: Mapped[str | None] = mapped_column(String, nullable=True)
+    what: Mapped[str] = mapped_column(Text)
+    why: Mapped[str] = mapped_column(Text, default="")
+    category: Mapped[str] = mapped_column(String, default="other")
+    created_at: Mapped[str] = mapped_column(String)
+
+    def as_dict(self):
+        return {c: getattr(self, c) for c in
+                ("id", "date", "area", "what", "why", "category", "created_at")}
 
 
 class TasteLog(Base):

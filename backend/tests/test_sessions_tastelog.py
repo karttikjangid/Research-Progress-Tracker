@@ -118,9 +118,12 @@ def _struggle(client, app, date, actual, planned):
 
 
 def test_met_struggle_timer_sets_timer_honored_and_streak(client, app):
+    # 2026-12-03: timer_honored is still derived and stored on day_log for
+    # compatibility, but it no longer earns a streak-day — a legacy struggle
+    # timer has no area/recall, so it isn't a counted session (clean-day rule).
     _struggle(client, app, "2026-07-13", actual=25, planned=20)
     out = client.post("/api/day/close").json()
-    assert out["current_streak"] == 1  # timer_honored True → streak-day
+    assert out["current_streak"] == 0
     from db import DayLog, SessionLocal
     s = SessionLocal()
     assert s.get(DayLog, "2026-07-13").timer_honored is True

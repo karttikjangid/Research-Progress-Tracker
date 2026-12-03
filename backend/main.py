@@ -22,8 +22,8 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fsrs import Card, Rating, Scheduler
-from pydantic import BaseModel, field_validator
-from sqlalchemy import update
+from pydantic import BaseModel, field_validator, model_validator
+from sqlalchemy import func, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 
 load_dotenv()  # before local imports that read env at call time
@@ -32,11 +32,14 @@ import clock  # noqa: E402
 import infra  # noqa: E402
 import llm  # noqa: E402
 import transcribe  # noqa: E402
-from db import (ARMS, CONTINUATION_STATES, DATA_DIR, DB_PATH, MAX_REVIEWS,  # noqa: E402
-                RECALL_PREFIX, SESSION_KINDS, SESSION_MAX_HOURS, Answer, DayLog,
-                AppSetting, DriftReport, GamingError, GatedLimitExceeded,
-                Glossary, HabitLog, LLMCall, Recording, Review, RoadmapTicket,
-                SessionLocal, Synthesis, Task, TasteLog, VocabFlag, WorkSession)
+from db import (AREAS, ARMS, CHECKPOINT_STATUSES, CONTINUATION_STATES,  # noqa: E402
+                DATA_DIR, DB_PATH, MAX_REVIEWS, MODES, RECALL_PREFIX,
+                SESSION_KINDS, SESSION_MAX_HOURS, Answer, AppSetting,
+                Checkpoint, DayLog, DriftReport, GamingError,
+                GatedLimitExceeded, Glossary, HabitLog, LLMCall, Mistake,
+                Recording, Review, RoadmapTicket, SessionLocal, SessionPause,
+                Synthesis, Task, TasteLog, VocabFlag, WeeklyTarget, WeekReview,
+                WorkSession)
 
 ROOT = Path(__file__).resolve().parent.parent
 MIN_RECORDING_SEC = 270  # 4:30
@@ -108,18 +111,37 @@ def _daily_maintenance():
     _catch_up()
 
 
+_LAST_CATCH_UP = None  # date of the last catch-up run in this process
+
+
 def _catch_up():
     s = SessionLocal()
     try:
+        # Work-session dates are included (2026-12-03): with the time-tracker
+        # UI a day may have sessions and nothing else, and must still close.
         dates = ({d for (d,) in s.query(Task.date)
                   .filter(Task.type != "reflection")}
-                 | {d for (d,) in s.query(Recording.date)})
+                 | {d for (d,) in s.query(Recording.date)}
+                 | {d for (d,) in s.query(WorkSession.date)})
+        # Empty days count too (2026-12-03, owner wants skipping to be
+        # visible): every calendar day since the first area-tagged work
+        # session is closed, so a day with no logging at all is a non-clean
+        # day (spends the week's grace, then breaks the streak). Days before
+        # the tracker existed are left alone — no retroactive history rewrite.
+        first = s.query(func.min(WorkSession.date)).filter(WorkSession.area.isnot(None)).scalar()
+        if first:
+            d, end = dt.date.fromisoformat(first), dt.date.fromisoformat(today())
+            while d < end:
+                dates.add(d.isoformat())
+                d += dt.timedelta(days=1)
         for date in sorted(dates):
             if date < today() and not s.get(DayLog, date):
-                sv = _streak_values(s, date, _timer_honored(s, date))
-                line = _close_line(s, date, sv) + " [late]"
+                clean = _clean_day(s, date)
+                sv = _streak_values(s, date, clean["clean"])
+                line = _close_line(s, date, sv, clean) + " [late]"
                 pinged = _ping(line)
                 s.add(DayLog(date=date, summary_line=line, pinged=pinged, late=True,
+                             timer_honored=_timer_honored(s, date),
                              streak_day=sv["streak_day"], grace_used=sv["grace_used"],
                              current_streak=sv["current_streak"],
                              longest_streak=sv["longest_streak"]))
@@ -839,29 +861,149 @@ def weekly_review(s=Depends(db)):
 # ---------- work sessions ----------
 # Time is measured server-side from started_at → _now(); the client is never
 # trusted for duration (same principle as recording length).
+#
+# Time-tracker redesign (2026-12-03): a session can be paused/resumed, and
+# working time = (end_or_now − started_at) − Σ pause durations. actual_minutes
+# stores that WORKING time on end. The idle rule is enforced by the server and
+# applied lazily on every session read/mutation (so a closed tab is handled):
+# a running, unpaused session whose last check-in (max of last_checkin_at, the
+# last resume, started_at) is more than IDLE_CHECK_MIN + IDLE_GRACE_MIN old is
+# auto-paused (reason 'idle') with paused_at backdated to anchor + IDLE_CHECK_MIN.
 
-def _end_session(sess: WorkSession, when: dt.datetime, aborted=False, trigger=""):
-    sess.ended_at = when.isoformat(timespec="seconds")
-    sess.actual_minutes = round(
-        (when - dt.datetime.fromisoformat(sess.started_at)).total_seconds() / 60, 2)
+IDLE_CHECK_MIN = 90        # "Still working?" is due this long after the last check-in
+IDLE_GRACE_MIN = 5         # ...and unanswered for this long → auto-pause
+DEEP_BLOCK_MIN = 50        # an unbroken block this long ticks the deep_block habit
+MIN_RECALL_CHARS = 60      # recall note floor (stripped chars) — see DECISIONS.md
+DELETE_MAX_MINUTES = 5     # a COUNTED session shorter than this may still be deleted
+
+
+def _ts(when: dt.datetime) -> str:
+    return when.isoformat(timespec="seconds")
+
+
+def _parse(ts: str) -> dt.datetime:
+    return dt.datetime.fromisoformat(ts)
+
+
+def _pauses_of(s, sid: int) -> list[SessionPause]:
+    return (s.query(SessionPause).filter(SessionPause.session_id == sid)
+            .order_by(SessionPause.id).all())
+
+
+def _pauses_by_session(s, ids) -> dict[int, list[SessionPause]]:
+    out: dict[int, list[SessionPause]] = {i: [] for i in ids}
+    if ids:
+        for p in (s.query(SessionPause).filter(SessionPause.session_id.in_(list(ids)))
+                  .order_by(SessionPause.id)):
+            out.setdefault(p.session_id, []).append(p)
+    return out
+
+
+def _open_pause(pauses):
+    return next((p for p in reversed(pauses) if p.resumed_at is None), None)
+
+
+def _compute_working_seconds(sess: WorkSession, pauses, now: dt.datetime) -> float:
+    start = _parse(sess.started_at)
+    end = _parse(sess.ended_at) if sess.ended_at else now
+    total = (end - start).total_seconds()
+    for p in pauses:
+        ps = max(_parse(p.paused_at), start)
+        pe = min(_parse(p.resumed_at) if p.resumed_at else end, end)
+        if pe > ps:
+            total -= (pe - ps).total_seconds()
+    return max(0.0, total)
+
+
+def _working_seconds(sess: WorkSession, pauses, now: dt.datetime) -> float:
+    """Ended sessions use the stored actual_minutes (authoritative, and legacy
+    rows may not have parseable stamps); running ones are computed live."""
+    if sess.ended_at:
+        return (sess.actual_minutes or 0) * 60
+    return _compute_working_seconds(sess, pauses, now)
+
+
+def _interrupting_pauses(pauses) -> int:
+    """Pauses that split the work: resumed and of non-zero length. The terminal
+    pause of a session ended while paused is closed at its own paused_at
+    (zero length) and does not count; neither does a currently-open pause."""
+    return sum(1 for p in pauses if p.resumed_at and p.resumed_at > p.paused_at)
+
+
+def _idle_anchor(sess: WorkSession, pauses) -> dt.datetime:
+    cands = [_parse(sess.started_at)]
+    if sess.last_checkin_at:
+        cands.append(_parse(sess.last_checkin_at))
+    cands += [_parse(p.resumed_at) for p in pauses if p.resumed_at]
+    return max(cands)
+
+
+def _apply_idle(s, sess: WorkSession, pauses, now: dt.datetime) -> bool:
+    if sess.ended_at or _open_pause(pauses):
+        return False
+    anchor = _idle_anchor(sess, pauses)
+    if now - anchor <= dt.timedelta(minutes=IDLE_CHECK_MIN + IDLE_GRACE_MIN):
+        return False
+    p = SessionPause(session_id=sess.id, reason="idle",
+                     paused_at=_ts(anchor + dt.timedelta(minutes=IDLE_CHECK_MIN)))
+    s.add(p)
+    pauses.append(p)
+    infra.log.info("session %s idle auto-paused at %s", sess.id, p.paused_at)
+    return True
+
+
+def _end_session(s, sess: WorkSession, when: dt.datetime, aborted=False, trigger="",
+                 pauses=None):
+    """Stamp ended_at + actual_minutes (= WORKING minutes). Ending while paused
+    ends the work at the pause time: the open pause is closed at its own
+    paused_at, so paused time is never counted."""
+    pauses = _pauses_of(s, sess.id) if pauses is None else pauses
+    op = _open_pause(pauses)
+    if op:
+        when = min(when, _parse(op.paused_at))
+        op.resumed_at = op.paused_at
+    sess.ended_at = _ts(when)
+    sess.actual_minutes = round(_compute_working_seconds(sess, pauses, when) / 60, 2)
     sess.aborted = aborted
     if trigger:
         sess.abort_trigger = trigger
 
 
-def _sweep_open_sessions(s, close_all: bool):
-    """Auto-abort open sessions: every one regardless of age (close_all), or
-    only ones that have outlived SESSION_MAX_HOURS.
+def _reconcile_sessions(s):
+    """Lazy server-side upkeep of open sessions, run on every session read or
+    mutation (and at startup):
+      1. idle rule (auto-pause, backdated) for every running session;
+      2. legacy kinds: the >SESSION_MAX_HOURS sweep (aborted, 'auto_close');
+      3. kind='work': a session left PAUSED for >SESSION_MAX_HOURS is ended at
+         its pause time (NOT aborted — its working time is real and it can
+         still be counted by adding a recall). Running work sessions never
+         need the 6h sweep: the idle rule caps them at 95 min past check-in."""
+    now = _now()
+    for sess in s.query(WorkSession).filter(WorkSession.ended_at == "").all():
+        pauses = _pauses_of(s, sess.id)
+        _apply_idle(s, sess, pauses, now)
+        if sess.kind == "work":
+            op = _open_pause(pauses)
+            if op and now - _parse(op.paused_at) > dt.timedelta(hours=SESSION_MAX_HOURS):
+                _end_session(s, sess, now, trigger="auto_end_paused", pauses=pauses)
+                infra.log.info("session %s auto-ended after a long pause", sess.id)
+        else:
+            age_h = (now - _parse(sess.started_at)).total_seconds() / 3600
+            if age_h > SESSION_MAX_HOURS:
+                _end_session(s, sess, now, aborted=True, trigger="auto_close",
+                             pauses=pauses)
+                infra.log.info("session %s auto-closed (age %.1fh)", sess.id, age_h)
+    s.commit()
 
-    close_all=True is no longer used anywhere (see _close_orphan_sessions) —
-    kept as a param, not removed, so a future caller has to make a deliberate
-    choice rather than silently inheriting today's default."""
+
+def _sweep_open_sessions(s, close_all: bool):
+    """Kept for compatibility. close_all=True aborts every open session;
+    otherwise this is the normal lazy reconcile (idle rule + stale sweep)."""
+    if not close_all:
+        return _reconcile_sessions(s)
     now = _now()
     for sess in s.query(WorkSession).filter(WorkSession.ended_at == ""):
-        age_h = (now - dt.datetime.fromisoformat(sess.started_at)).total_seconds() / 3600
-        if close_all or age_h > SESSION_MAX_HOURS:
-            _end_session(sess, now, aborted=True, trigger="auto_close")
-            infra.log.info("session %s auto-closed (age %.1fh)", sess.id, age_h)
+        _end_session(s, sess, now, aborted=True, trigger="auto_close")
     s.commit()
 
 
@@ -873,38 +1015,104 @@ def _close_orphan_sessions():
     ANY server restart mid-session — a Render redeploy, or the free tier's
     15-minute idle spin-down waking back up on the next request — instantly
     and permanently killed a struggle timer no matter how close to done it
-    was. That collides almost every time with how the timer is actually meant
-    to be used: 20 minutes of NOT touching the site while doing the work,
-    which is exactly the inactivity pattern that triggers a free-tier spin-
-    down. started_at survives a restart fine (Litestream replicates the DB);
-    the session just needs to not be preemptively murdered for existing.
-    The original motivation for close_all=True — a stale localStorage lock
-    showing 'session running' after a crash — is now solved differently, by
-    the frontend reconciling against GET /api/sessions/current on mount
-    (see Today.jsx) rather than trusting a client-side cache, so close_all
-    is no longer needed to keep the UI honest."""
+    was. started_at survives a restart fine (Litestream replicates the DB);
+    the session just needs to not be preemptively murdered for existing. The
+    frontend reconciles against GET /api/sessions/current on mount instead."""
     s = SessionLocal()
     try:
-        _sweep_open_sessions(s, close_all=False)
+        _reconcile_sessions(s)
     finally:
         s.close()
 
 
 def _timer_honored(s, date: str) -> bool:
-    """The one source of timer_honored: a completed (not auto-aborted)
-    struggle_timer session that met its planned minutes. Wired into the streak
-    and the day-close ping via day_log.timer_honored — not duplicated."""
+    """Legacy: a completed (not auto-aborted) struggle_timer session that met
+    its planned minutes. No longer part of the streak rule (2026-12-03); still
+    stored on day_log.timer_honored for compatibility."""
     return s.query(WorkSession).filter(
         WorkSession.date == date, WorkSession.kind == "struggle_timer",
         WorkSession.aborted.is_(False), WorkSession.ended_at != "",
         WorkSession.actual_minutes >= WorkSession.planned_minutes).count() > 0
 
 
+def _is_counted(sess: WorkSession) -> bool:
+    """A session's hours count iff it ended, has an area, and has a recall."""
+    return bool(sess.ended_at and sess.area and (sess.recall or "").strip()
+                and not sess.aborted)
+
+
+def _is_active(sess: WorkSession) -> bool:
+    """Active work = recall, or practice WITH a cold attempt. Practice without
+    a cold attempt is passive (it lowers the week's active share)."""
+    return sess.mode == "recall" or (sess.mode == "practice"
+                                     and bool((sess.cold_attempt or "").strip()))
+
+
+def _is_deep(sess: WorkSession, pauses, now) -> bool:
+    return (not sess.aborted and _interrupting_pauses(pauses) == 0
+            and _working_seconds(sess, pauses, now) >= DEEP_BLOCK_MIN * 60)
+
+
+def _session_view(sess: WorkSession, pauses, now: dt.datetime) -> dict:
+    d = sess.as_dict()
+    running = not sess.ended_at
+    op = _open_pause(pauses) if running else None
+    ws = _working_seconds(sess, pauses, now)
+    counted = _is_counted(sess)
+    d.update({
+        "running": running, "paused": bool(op),
+        "paused_at": op.paused_at if op else None,
+        "pause_reason": op.reason if op else None,
+        "pauses": [p.as_dict() for p in pauses],
+        "working_seconds": int(ws), "working_minutes": round(ws / 60, 2),
+        "has_recall": bool((sess.recall or "").strip()),
+        "has_cold_attempt": bool((sess.cold_attempt or "").strip()),
+        "counted": counted, "active": _is_active(sess),
+        "deep": _is_deep(sess, pauses, now),
+        "deletable": (not counted) or ws < DELETE_MAX_MINUTES * 60,
+        "next_checkin_due_at": None, "auto_pause_at": None,
+        "break_seconds": None, "suggested_break_seconds": None,
+    })
+    if running and not op:
+        anchor = _idle_anchor(sess, pauses)
+        d["next_checkin_due_at"] = _ts(anchor + dt.timedelta(minutes=IDLE_CHECK_MIN))
+        d["auto_pause_at"] = _ts(anchor + dt.timedelta(
+            minutes=IDLE_CHECK_MIN + IDLE_GRACE_MIN))
+    if op:
+        d["break_seconds"] = int(max(0, (now - _parse(op.paused_at)).total_seconds()))
+        d["suggested_break_seconds"] = int(ws / 5)   # Flowmodoro: worked ÷ 5
+    return d
+
+
+def _view(s, sess: WorkSession) -> dict:
+    return _session_view(sess, _pauses_of(s, sess.id), _now())
+
+
+def _clean_text(v: str | None, field: str, max_len: int) -> str:
+    v = (v or "").strip()
+    if len(v) > max_len:
+        raise ValueError(f"{field} must be at most {max_len} characters")
+    return v
+
+
+def _valid_recall(v: str) -> str:
+    v = (v or "").strip()
+    if len(v) < MIN_RECALL_CHARS:
+        raise ValueError(f"recall must be at least {MIN_RECALL_CHARS} characters "
+                         "— write what you learned from memory")
+    if len(v) > 10_000:
+        raise ValueError("recall must be at most 10000 characters")
+    return v
+
+
 class SessionStart(BaseModel):
-    kind: str
-    planned_minutes: int
+    kind: str = "work"
+    planned_minutes: int | None = None
     notes: str | None = None
     task_id: int | None = None
+    area: str | None = None
+    mode: str | None = None
+    cold_attempt: str | None = None
 
     @field_validator("kind")
     @classmethod
@@ -916,59 +1124,203 @@ class SessionStart(BaseModel):
     @field_validator("planned_minutes")
     @classmethod
     def _planned(cls, v):
-        if v <= 0:
+        if v is not None and v <= 0:
             raise ValueError("planned_minutes must be positive")
         return v
+
+    @field_validator("area")
+    @classmethod
+    def _area(cls, v):
+        if v is not None and v not in AREAS:
+            raise ValueError(f"area must be one of {', '.join(AREAS)}")
+        return v
+
+    @field_validator("mode")
+    @classmethod
+    def _mode(cls, v):
+        if v is not None and v not in MODES:
+            raise ValueError(f"mode must be one of {', '.join(MODES)}")
+        return v
+
+    @field_validator("cold_attempt")
+    @classmethod
+    def _cold(cls, v):
+        return _clean_text(v, "cold_attempt", 10_000)
+
+    @model_validator(mode="after")
+    def _shape(self):
+        if self.kind == "work":
+            if not self.area or not self.mode:
+                raise ValueError("a work session needs an area and a mode")
+        elif self.planned_minutes is None:
+            raise ValueError("planned_minutes is required for this kind")
+        return self
 
 
 class SessionEnd(BaseModel):
     notes: str | None = None
+    recall: str | None = None
+
+    @field_validator("recall")
+    @classmethod
+    def _recall(cls, v):
+        return None if v is None or not v.strip() else _valid_recall(v)
+
+
+class RecallIn(BaseModel):
+    recall: str
+
+    @field_validator("recall")
+    @classmethod
+    def _recall(cls, v):
+        return _valid_recall(v)
+
+
+class ColdAttemptIn(BaseModel):
+    cold_attempt: str
+
+    @field_validator("cold_attempt")
+    @classmethod
+    def _cold(cls, v):
+        v = _clean_text(v, "cold_attempt", 10_000)
+        if not v:
+            raise ValueError("cold_attempt must not be empty")
+        return v
+
+
+def _load_session(s, sid: int) -> WorkSession:
+    _reconcile_sessions(s)
+    sess = s.get(WorkSession, sid)
+    if not sess:
+        raise HTTPException(404, "no such session")
+    return sess
 
 
 @app.get("/api/sessions/current")
 def current_session(s=Depends(db)):
-    """Backend-authoritative truth for 'is a session actually running', so the
-    frontend's localStorage cache (which only updates on a clean end_session
-    call) can reconcile after a server restart, crash, or stale reload instead
-    of showing a false lock. Sweeps >6h stragglers first so this is never
-    itself stale. Supersedes the work-sessions session's 'no GET-sessions
-    endpoint by design' — that call was about avoiding an unneeded surface,
-    not a deliberate ban; a read-only reconciliation source is worth adding to
-    fix a real false-lock bug per CLAUDE.md's authority to relax brittle
-    locking. See SESSION_LOG.md. `task_id` is a real column now (see
-    022_session_task_link.sql), so this reconciliation is exact — the
-    frontend no longer has to guess which task a recovered session belongs
-    to from a possibly-missing local cache."""
-    _sweep_open_sessions(s, close_all=False)
+    """Backend-authoritative truth for 'is a session running' (reconciled first:
+    idle rule + stale sweep, so this is never itself stale). Returns the open
+    session's view — pause state, working_seconds, next_checkin_due_at — or
+    null. See SESSION_LOG.md (2026-08-06 false-lock fix, 2026-12-03 redesign)."""
+    _reconcile_sessions(s)
     sess = s.query(WorkSession).filter(WorkSession.ended_at == "").first()
-    return sess.as_dict() if sess else None
+    return _view(s, sess) if sess else None
 
 
 @app.post("/api/sessions/start", status_code=201)
 def start_session(body: SessionStart, s=Depends(db)):
-    _sweep_open_sessions(s, close_all=False)  # retire >6h stragglers before the check
-    if s.query(WorkSession).filter(WorkSession.ended_at == "").count():
-        raise HTTPException(409, "a session is already running — end it first")
-    sess = WorkSession(date=today(), kind=body.kind, planned_minutes=body.planned_minutes,
-                       started_at=_now().isoformat(timespec="seconds"),
-                       notes=(body.notes or ""), task_id=body.task_id)
+    _reconcile_sessions(s)  # idle rule + retire stragglers before the check
+    open_ = s.query(WorkSession).filter(WorkSession.ended_at == "").first()
+    if open_:
+        # Not a dead end: hand back the open session so the UI can offer
+        # resume / end instead of an opaque "already running".
+        return JSONResponse(status_code=409, content={
+            "detail": "a session is already running — end it first",
+            "open_session": _view(s, open_)})
+    sess = WorkSession(date=today(), kind=body.kind,
+                       planned_minutes=body.planned_minutes or 0,
+                       started_at=_ts(_now()), notes=(body.notes or ""),
+                       task_id=body.task_id, area=body.area, mode=body.mode,
+                       cold_attempt=body.cold_attempt or "")
     s.add(sess)
     s.commit()
-    return sess.as_dict()
+    return _view(s, sess)
+
+
+@app.post("/api/sessions/{sid}/pause")
+def pause_session(sid: int, s=Depends(db)):
+    sess = _load_session(s, sid)
+    pauses = _pauses_of(s, sid)
+    if sess.ended_at:
+        raise HTTPException(409, "session already ended")
+    if _open_pause(pauses):
+        raise HTTPException(409, "session is already paused")
+    s.add(SessionPause(session_id=sid, paused_at=_ts(_now()), reason="manual"))
+    s.commit()
+    return _view(s, sess)
+
+
+@app.post("/api/sessions/{sid}/resume")
+def resume_session(sid: int, s=Depends(db)):
+    sess = _load_session(s, sid)
+    if sess.ended_at:
+        raise HTTPException(409, "session already ended")
+    op = _open_pause(_pauses_of(s, sid))
+    if not op:
+        raise HTTPException(409, "session is not paused")
+    op.resumed_at = _ts(_now())
+    s.commit()
+    return _view(s, sess)
+
+
+@app.post("/api/sessions/{sid}/checkin")
+def checkin_session(sid: int, s=Depends(db)):
+    """Answer to "Still working?". Applied AFTER the idle rule, so a check-in
+    that arrives past the 5-minute grace finds the session already paused (409)
+    and the unattended time is not counted."""
+    sess = _load_session(s, sid)
+    if sess.ended_at:
+        raise HTTPException(409, "session already ended")
+    if _open_pause(_pauses_of(s, sid)):
+        raise HTTPException(409, "session is paused — resume it instead")
+    sess.last_checkin_at = _ts(_now())
+    s.commit()
+    return _view(s, sess)
+
+
+@app.post("/api/sessions/{sid}/recall")
+def set_recall(sid: int, body: RecallIn, s=Depends(db)):
+    """From-memory recall, written after the session ends. Editable. A session
+    only counts toward hours/habits once this is non-empty."""
+    sess = _load_session(s, sid)
+    if not sess.ended_at:
+        raise HTTPException(409, "end the session before writing its recall")
+    sess.recall = body.recall
+    s.commit()
+    return _view(s, sess)
+
+
+@app.post("/api/sessions/{sid}/cold-attempt")
+def set_cold_attempt(sid: int, body: ColdAttemptIn, s=Depends(db)):
+    """Write/replace the cold attempt while the session is still open. Refused
+    after end: a cold attempt written after the session is not cold."""
+    sess = _load_session(s, sid)
+    if sess.ended_at:
+        raise HTTPException(409, "a cold attempt can't be added after the session ended")
+    sess.cold_attempt = body.cold_attempt
+    s.commit()
+    return _view(s, sess)
 
 
 @app.post("/api/sessions/{sid}/end")
 def end_session(sid: int, body: SessionEnd | None = None, s=Depends(db)):
-    sess = s.get(WorkSession, sid)
-    if not sess:
-        raise HTTPException(404, "no such session")
+    sess = _load_session(s, sid)
     if sess.ended_at:
         raise HTTPException(409, "session already ended")
     if body and body.notes:
         sess.notes = body.notes
-    _end_session(sess, _now())
+    if body and body.recall:
+        sess.recall = body.recall
+    _end_session(s, sess, _now())
     s.commit()
-    return sess.as_dict()
+    return _view(s, sess)
+
+
+@app.delete("/api/sessions/{sid}")
+def delete_session(sid: int, s=Depends(db)):
+    """Remove a mis-started session. Allowed iff the session is NOT counted
+    (running, no area, or no recall yet) or has < DELETE_MAX_MINUTES working
+    minutes. A counted session of real length is history and stays."""
+    sess = _load_session(s, sid)
+    pauses = _pauses_of(s, sid)
+    if not _session_view(sess, pauses, _now())["deletable"]:
+        raise HTTPException(409, f"a counted session of {DELETE_MAX_MINUTES}+ "
+                                 "minutes can't be deleted")
+    for p in pauses:
+        s.delete(p)
+    s.delete(sess)
+    s.commit()
+    return {"deleted": sid}
 
 
 # ---------- tastelog (immutable end-of-day consolidation) ----------
@@ -1206,17 +1558,30 @@ def vocab_ledger(s=Depends(db)):
 
 # ---------- day close / week / history ----------
 
+def _fmt_minutes(m: float) -> str:
+    m = int(round(m))
+    return f"{m // 60}h {m % 60:02d}m" if m >= 60 else f"{m}m"
+
+
 def _summary(s, date: str) -> str:
+    """Day-close line. Leads with counted session time (the redesign's core).
+    Gated/simple task parts appear only when that day had such tasks; the
+    verbal drill is optional now, so its absence is no longer flagged."""
+    sess = s.query(WorkSession).filter(WorkSession.date == date).all()
+    counted = [w for w in sess if _is_counted(w)]
     gated = s.query(Task).filter(Task.date == date, Task.type == "gated").all()
     simple = s.query(Task).filter(Task.date == date, Task.type == "simple").all()
     verbal = (s.query(Recording)
               .filter(Recording.date == date, Recording.audit_viewed).count() > 0)
     nice = dt.date.fromisoformat(date).strftime("%b %-d")
-    parts = [f"{sum(t.status == 'passed' for t in gated)}/{len(gated)} gated passed"
-             if gated else "no gated tasks",
-             f"{sum(t.status == 'done' for t in simple)}/{len(simple)} simple done"
-             if simple else "no simple tasks",
-             "verbal done" if verbal else "verbal MISSED"]
+    parts = [f"{_fmt_minutes(sum(w.actual_minutes or 0 for w in counted))} counted "
+             f"({len(counted)}/{len(sess)} sessions)" if sess else "no sessions"]
+    if gated:
+        parts.append(f"{sum(t.status == 'passed' for t in gated)}/{len(gated)} gated passed")
+    if simple:
+        parts.append(f"{sum(t.status == 'done' for t in simple)}/{len(simple)} simple done")
+    if verbal:
+        parts.append("verbal done")
     return f"{nice}: " + ", ".join(parts)
 
 
@@ -1259,21 +1624,10 @@ def _grace_used_this_week(s, date: str) -> bool:
     return False
 
 
-def _streak_values(s, date: str, timer_honored: bool) -> dict:
-    """Pure function of (this day's tasks/reviews/timer) + PRIOR day_logs.
-    A streak-day requires all three: timer honored, no gated task ended
-    failed_final, and no review overdue by more than MAX_OVERDUE_STREAK_DAYS."""
-    failed_final = s.query(Task).filter(
-        Task.date == date, Task.status == "failed_final").count() > 0
-    cutoff = (dt.date.fromisoformat(date)
-              - dt.timedelta(days=MAX_OVERDUE_STREAK_DAYS)).isoformat()
-    # Deliberate: sticking-point reviews (source task type "reflection") count
-    # here too — ignoring a logged sticking point breaks the streak exactly like
-    # a lapsed passed-task review, to enforce follow-through on retrieval.
-    overdue = s.query(Review).filter(
-        Review.status == "due", Review.due_date < cutoff).count() > 0
-    streak_day = bool(timer_honored) and not failed_final and not overdue
-
+def _streak_values(s, date: str, streak_day: bool) -> dict:
+    """Streak accumulation given whether `date` is a clean day (see _clean_day)
+    + PRIOR day_logs. Grace logic is unchanged from the 2026-07-11 design."""
+    streak_day = bool(streak_day)
     prev = (s.query(DayLog).filter(DayLog.date < date)
             .order_by(DayLog.date.desc()).first())
     prev_current = prev.current_streak if prev else 0
@@ -1292,11 +1646,34 @@ def _streak_values(s, date: str, timer_honored: bool) -> dict:
             "longest_streak": max(prev_longest, current)}
 
 
-def _close_line(s, date: str, sv: dict) -> str:
-    """The ping/day_log line: base summary + reviews due + streak numbers, and
-    a TASTELOG MISSING flag when the day had sessions but no judgment row."""
+CLEAN_DAY_KEYS = ("counted_session", "recall_notes", "reviews_clear", "deep_block")
+
+
+def _clean_day(s, date: str) -> dict:
+    """Clean day (2026-12-03 rule): ≥1 counted session AND every finished
+    session has a recall note AND the review queue is clear AND one unbroken
+    deep block. Supersedes timer_honored / failed_final / overdue>2."""
+    habits = {h["key"]: h for h in _habits_for_dates(s, [date])[date]}
+    counted = habits["recall_notes"]["counted_sessions"]
+    conds = [
+        {"key": "counted_session", "met": counted > 0, "fixable": True,
+         "label": "At least one counted session (ended, with a recall note)",
+         "detail": f"{counted} counted"},
+    ] + [{"key": k, "met": habits[k]["status"] == "met", "fixable": True,
+          "label": habits[k]["label"], "detail": habits[k]["detail"]}
+         for k in ("recall_notes", "reviews_clear", "deep_block")]
+    return {"clean": all(c["met"] for c in conds), "conditions": conds}
+
+
+def _close_line(s, date: str, sv: dict, clean: dict | None = None) -> str:
+    """The ping/day_log line: base summary + reviews due + streak numbers +
+    clean-day verdict, and a TASTELOG MISSING flag when the day had sessions
+    but no reflection row."""
     line = (f"{_summary(s, date)}, {_reviews_due_count(s, date)} reviews due"
             f" · streak {sv['current_streak']} (best {sv['longest_streak']})")
+    if clean is not None:
+        missing = [c["key"].replace("_", " ") for c in clean["conditions"] if not c["met"]]
+        line += " · clean day" if not missing else f" · not clean: {', '.join(missing)}"
     has_sessions = s.query(WorkSession).filter(WorkSession.date == date).count() > 0
     if has_sessions and not s.get(TasteLog, date):
         line += " · TASTELOG MISSING"
@@ -1304,23 +1681,26 @@ def _close_line(s, date: str, sv: dict) -> str:
 
 
 class DayCloseIn(BaseModel):
+    # Legacy compatibility only: stored on day_log.timer_honored, no longer
+    # part of the streak rule (2026-12-03).
     timer_honored: bool | None = None
 
 
 @app.post("/api/day/close")
 def close_day(body: DayCloseIn | None = None, s=Depends(db)):
     date = today()
+    _reconcile_sessions(s)
     row = s.get(DayLog, date)
-    # timer_honored is earned by a completed struggle_timer session; an explicit
-    # body value still overrides it (manual/test escape hatch).
     th = (body.timer_honored if body and body.timer_honored is not None
           else _timer_honored(s, date))
-    sv = _streak_values(s, date, th)
-    line = _close_line(s, date, sv)
+    clean = _clean_day(s, date)
+    sv = _streak_values(s, date, clean["clean"])
+    line = _close_line(s, date, sv, clean)
     if row and row.summary_line == line:  # idempotent: same state, no second ping
         return {"summary_line": line, "pinged": row.pinged, "already_closed": True,
                 "current_streak": sv["current_streak"],
-                "longest_streak": sv["longest_streak"]}
+                "longest_streak": sv["longest_streak"],
+                "streak_day": sv["streak_day"], "conditions": clean["conditions"]}
     pinged = _ping(line)
     row = row or DayLog(date=date)
     row.summary_line, row.pinged, row.timer_honored = line, pinged, th
@@ -1331,57 +1711,132 @@ def close_day(body: DayCloseIn | None = None, s=Depends(db)):
     infra.backup(DB_PATH, date)  # never blocks: backup() swallows its own errors
     return {"summary_line": line, "pinged": pinged, "already_closed": False,
             "current_streak": sv["current_streak"],
-            "longest_streak": sv["longest_streak"]}
+            "longest_streak": sv["longest_streak"],
+            "streak_day": sv["streak_day"], "conditions": clean["conditions"]}
 
 
-@app.get("/api/streak")
-def streak(s=Depends(db)):
+def _streak_dict(s) -> dict:
     row = s.query(DayLog).order_by(DayLog.date.desc()).first()
-    # closed_today: the frontend's only backend-truth source for "is today's
-    # file already closed" — without it, App.jsx's `closed` flag lived purely
-    # in React state and reverted to false on every reload/reopen even though
-    # the day was genuinely closed (bug: "completed day doesn't show as
-    # complete"). See SESSION_LOG.md.
+    # closed_today: backend truth for "is today's file already closed".
     return {"current_streak": row.current_streak if row else 0,
             "longest_streak": row.longest_streak if row else 0,
             "closed_today": bool(row and row.date == today())}
 
 
+@app.get("/api/streak")
+def streak(s=Depends(db)):
+    return _streak_dict(s)
+
+
 @app.get("/api/streak/today")
 def streak_today(s=Depends(db)):
-    """The three streak conditions, evaluated PROVISIONALLY for today.
-
-    Read-only and deliberately NON-PERSISTING: decisions.md is explicit that
-    the streak is computed only at day-close, and writing a day_log row here
-    would make `_catch_up` treat today as already closed. This recomputes the
-    same predicates `_streak_values` uses so the UI can show which conditions
-    are met and — the point — which are still fixable before closing, instead
-    of the streak being a verdict you only see afterwards.
-
-    `fixable` distinguishes a condition you can still satisfy today (start and
-    finish the timer, grade the overdue review) from one that is already
-    settled (a task that ended failed_final cannot be un-failed today)."""
+    """The clean-day conditions, evaluated PROVISIONALLY for today. Read-only
+    and NON-PERSISTING (writing a day_log row here would make `_catch_up` treat
+    today as already closed). Every condition is still fixable today."""
+    _reconcile_sessions(s)
     date = today()
-    th = _timer_honored(s, date)
-    failed_final = s.query(Task).filter(
-        Task.date == date, Task.status == "failed_final").count() > 0
-    cutoff = (dt.date.fromisoformat(date)
-              - dt.timedelta(days=MAX_OVERDUE_STREAK_DAYS)).isoformat()
-    overdue = s.query(Review).filter(
-        Review.status == "due", Review.due_date < cutoff).count() > 0
-    return {
-        "date": date,
-        "streak_day": th and not failed_final and not overdue,
-        "grace_available": not _grace_used_this_week(s, date),
-        "conditions": [
-            {"key": "timer", "met": th, "fixable": True,
-             "label": "Finish a struggle timer for its planned minutes"},
-            {"key": "no_failed_final", "met": not failed_final, "fixable": False,
-             "label": "No exhibit failed twice"},
-            {"key": "reviews_current", "met": not overdue, "fixable": True,
-             "label": f"No review overdue by more than {MAX_OVERDUE_STREAK_DAYS} days"},
-        ],
-    }
+    clean = _clean_day(s, date)
+    return {"date": date, "streak_day": clean["clean"],
+            "grace_available": not _grace_used_this_week(s, date),
+            "conditions": clean["conditions"]}
+
+
+# ---------- habits (computed from data, never self-reported) ----------
+
+HABIT_LABELS = {
+    "recall_notes": "Recall note after every session",
+    "cold_attempt": "Cold attempt before solutions (practice)",
+    "reviews_clear": "Review queue cleared",
+    "deep_block": f"One unbroken deep block (≥{DEEP_BLOCK_MIN} min, no pause)",
+    "mistakes_logged": "Mistake log",
+}
+REQUIRED_HABITS = ("recall_notes", "cold_attempt", "reviews_clear", "deep_block")
+
+
+def _local_date_of_ts(ts: str) -> str | None:
+    try:
+        return clock.local_date_of(_parse(ts))
+    except (TypeError, ValueError):
+        return None
+
+
+def _reviews_due_on(reviews, date: str) -> int:
+    """How many reviews were due (unreviewed) at the end of `date`: due_date ≤
+    date and either still due, or graded on a LATER local date. For today this
+    equals _reviews_due_count; for past days it is the historical truth."""
+    n = 0
+    for r in reviews:
+        if r.due_date > date:
+            continue
+        if r.status == "due":
+            n += 1
+        elif r.graded_at:
+            g = _local_date_of_ts(r.graded_at)
+            if g and g > date:
+                n += 1
+    return n
+
+
+def _habits_for_dates(s, dates: list[str]) -> dict[str, list[dict]]:
+    """Batch-compute the five habits for each date. Status per habit:
+    'met' | 'unmet' | 'n/a' (cold_attempt with no practice) | 'info'
+    (mistakes_logged — informational, never required) | 'future'."""
+    if not dates:
+        return {}
+    lo, hi, now, tdy = min(dates), max(dates), _now(), today()
+    sess_all = (s.query(WorkSession)
+                .filter(WorkSession.date >= lo, WorkSession.date <= hi).all())
+    pauses = _pauses_by_session(s, [w.id for w in sess_all])
+    reviews = s.query(Review).filter(Review.due_date <= hi).all()
+    mistakes = s.query(Mistake).filter(Mistake.date >= lo, Mistake.date <= hi).all()
+    out = {}
+    for d in dates:
+        if d > tdy:
+            out[d] = [{"key": k, "label": HABIT_LABELS[k], "status": "future",
+                       "detail": "", "required": k in REQUIRED_HABITS}
+                      for k in HABIT_LABELS]
+            continue
+        day = [w for w in sess_all if w.date == d and not w.aborted]
+        ended = [w for w in day if w.ended_at]
+        with_recall = [w for w in ended if (w.recall or "").strip()]
+        counted = sum(1 for w in ended if _is_counted(w))
+        practice = [w for w in day if w.mode == "practice"]
+        cold = [w for w in practice if (w.cold_attempt or "").strip()]
+        due = _reviews_due_on(reviews, d)
+        deep = [w for w in day if _is_deep(w, pauses[w.id], now)]
+        best = max((_working_seconds(w, pauses[w.id], now) for w in day
+                    if _interrupting_pauses(pauses[w.id]) == 0), default=0) / 60
+        n_mist = sum(1 for m in mistakes if m.date == d)
+        rows = [
+            {"key": "recall_notes",
+             "status": "met" if ended and len(with_recall) == len(ended) else "unmet",
+             "detail": (f"{len(with_recall)}/{len(ended)} sessions have a recall note"
+                        if ended else "no finished session yet"),
+             "counted_sessions": counted},
+            {"key": "cold_attempt",
+             "status": "n/a" if not practice else
+                       ("met" if len(cold) == len(practice) else "unmet"),
+             "detail": (f"{len(cold)}/{len(practice)} practice sessions had one"
+                        if practice else "no practice sessions")},
+            {"key": "reviews_clear", "status": "met" if due == 0 else "unmet",
+             "detail": f"{due} due" if due else "queue clear"},
+            {"key": "deep_block", "status": "met" if deep else "unmet",
+             "detail": f"longest unbroken block {int(best)} min"},
+            {"key": "mistakes_logged", "status": "info",
+             "detail": f"{n_mist} logged", "count": n_mist},
+        ]
+        for r in rows:
+            r["label"] = HABIT_LABELS[r["key"]]
+            r["required"] = r["key"] in REQUIRED_HABITS
+        out[d] = rows
+    return out
+
+
+def _habit_pct(grid: dict[str, list[dict]]) -> float | None:
+    """Share of applicable required-habit cells met (n/a, info, future excluded)."""
+    cells = [h for rows in grid.values() for h in rows
+             if h["required"] and h["status"] in ("met", "unmet")]
+    return round(sum(h["status"] == "met" for h in cells) / len(cells), 3) if cells else None
 
 
 def _opt(fn, default):
@@ -1496,8 +1951,10 @@ def export(from_: str | None = Query(None, alias="from"),
     return PlainTextResponse(_export_markdown(s, from_, to), media_type="text/markdown")
 
 
-@app.get("/api/week")
-def week():
+@app.get("/api/week/plan")
+def week_plan():
+    """The hand-edited week.yaml plan (was GET /api/week before 2026-12-03;
+    that path now serves the time-tracker week view)."""
     try:
         return yaml.safe_load((ROOT / "week.yaml").read_text()) or {}
     except FileNotFoundError:
@@ -1514,7 +1971,7 @@ _THEME_KEY = "week_theme"
 @app.get("/api/theme")
 def get_theme(s=Depends(db)):
     row = s.get(AppSetting, _THEME_KEY)
-    plan = ((week().get("themes") or [""]) or [""])[0]
+    plan = ((week_plan().get("themes") or [""]) or [""])[0]
     custom = row.value if (row and row.value) else None
     return {"theme": custom if custom is not None else plan,
             "custom": custom is not None,
@@ -1792,6 +2249,462 @@ def toggle_habit(habit_id: str, body: HabitToggle | None = None, s=Depends(db)):
     row.ts = clock.now_utc().isoformat(timespec="seconds")
     s.commit()
     return {"habit_id": habit_id, "date": date, "done": row.done}
+
+
+# ---------- time tracker: Today / Week / targets / checkpoints / mistakes ----------
+# (2026-12-03 redesign, see REDESIGN_PLAN.md). Everything here is computed
+# server-side from sessions + pauses + reviews; the client only displays.
+
+AREA_LABELS = {"dsa": "DSA", "research": "Research", "ml_theory": "ML theory",
+               "core_cs": "Core CS/LLD", "ml_systems": "ML systems"}
+DEFAULT_TARGETS = {"dsa": 14, "research": 15, "ml_theory": 8, "core_cs": 5,
+                   "ml_systems": 4}
+PLACEHOLDER_CHECKPOINTS = [("dsa", "1 timed DSA contest"),
+                           ("research", "Research: next V-JEPA 2 milestone")] + [
+    (a, "Define this week's goal") for a in ("ml_theory", "core_cs", "ml_systems")]
+MAX_CHECKPOINTS_PER_AREA = 3
+MIN_REVIEW_NOTES_CHARS = 20
+PAST_WEEKS = 8
+
+
+def _week_start(date: str) -> str:
+    d = dt.date.fromisoformat(date)
+    return (d - dt.timedelta(days=d.weekday())).isoformat()
+
+
+def _week_dates(ws: str) -> list[str]:
+    d = dt.date.fromisoformat(ws)
+    return [(d + dt.timedelta(days=i)).isoformat() for i in range(7)]
+
+
+def _shift(date: str, days: int) -> str:
+    return (dt.date.fromisoformat(date) + dt.timedelta(days=days)).isoformat()
+
+
+def _targets(s) -> dict[str, float]:
+    t = dict(DEFAULT_TARGETS)
+    t.update({r.area: r.hours for r in s.query(WeeklyTarget)})
+    return {a: float(t.get(a, 0)) for a in AREAS}
+
+
+def _iso(date: str) -> dict:
+    y, w, wd = dt.date.fromisoformat(date).isocalendar()
+    return {"iso_year": y, "iso_week": w, "weekday": wd}
+
+
+def _norm_date(v: str | None, field: str) -> str | None:
+    if v is None:
+        return None
+    try:
+        return dt.date.fromisoformat(v).isoformat()
+    except ValueError:
+        raise HTTPException(422, f"{field} must be YYYY-MM-DD")
+
+
+@app.get("/api/today")
+def today_view(s=Depends(db)):
+    """One payload for the whole Today screen."""
+    global _LAST_CATCH_UP
+    if _LAST_CATCH_UP != today():  # server left running past midnight
+        _catch_up()
+        _LAST_CATCH_UP = today()
+    _reconcile_sessions(s)
+    date, now = today(), _now()
+    rows = (s.query(WorkSession).filter(WorkSession.date == date)
+            .order_by(WorkSession.id).all())
+    open_ = s.query(WorkSession).filter(WorkSession.ended_at == "").first()
+    pauses = _pauses_by_session(s, [w.id for w in rows] + ([open_.id] if open_ else []))
+    views = [_session_view(w, pauses[w.id], now) for w in rows]
+    targets = _targets(s)
+    by_area = {a: {"label": AREA_LABELS[a], "minutes": 0.0,
+                   "target_minutes": round(targets[a] * 60 / 7, 1)} for a in AREAS}
+    for v in views:
+        if v["counted"]:
+            by_area[v["area"]]["minutes"] += v["working_minutes"]
+    for a in by_area.values():
+        a["minutes"] = round(a["minutes"], 2)
+    clean = _clean_day(s, date)
+    return {
+        "date": date, **_iso(date), "week_start": _week_start(date),
+        "current": _session_view(open_, pauses[open_.id], now) if open_ else None,
+        "sessions": views,
+        "by_area": by_area,
+        "total_minutes": round(sum(a["minutes"] for a in by_area.values()), 2),
+        "target_total_minutes": round(sum(targets.values()) * 60 / 7, 1),
+        "uncounted_minutes": round(sum(v["working_minutes"] for v in views
+                                       if not v["counted"] and not v["running"]), 2),
+        "habits": _habits_for_dates(s, [date])[date],
+        "clean_day": {"provisional": clean["clean"], "conditions": clean["conditions"],
+                      "grace_available": not _grace_used_this_week(s, date)},
+        "reviews_due": _reviews_due_count(s, date),
+        "streak": _streak_dict(s),
+        "idle": {"check_minutes": IDLE_CHECK_MIN, "grace_minutes": IDLE_GRACE_MIN,
+                 "deep_block_minutes": DEEP_BLOCK_MIN,
+                 "min_recall_chars": MIN_RECALL_CHARS},
+    }
+
+
+def _prev_week_unreviewed(s, ws: str) -> bool:
+    """Gate: week W's checkpoints can't be set while W−1 had checkpoints and
+    has no review row."""
+    prev = _shift(ws, -7)
+    return (s.query(Checkpoint).filter(Checkpoint.week_start == prev).count() > 0
+            and s.get(WeekReview, prev) is None)
+
+
+def _maybe_seed_checkpoints(s, ws: str):
+    """Seed placeholder checkpoints for the CURRENT week, once. Idempotent via
+    an app_setting marker (deleting every checkpoint does not re-seed). Not
+    seeded while the previous week's review gate is closed."""
+    if ws != _week_start(today()):
+        return
+    key = f"checkpoints_seeded:{ws}"
+    if s.get(AppSetting, key):
+        return
+    if not s.query(Checkpoint).filter(Checkpoint.week_start == ws).count():
+        if _prev_week_unreviewed(s, ws):
+            return
+        stamp = _ts(_now())
+        for area, title in PLACEHOLDER_CHECKPOINTS:
+            s.add(Checkpoint(week_start=ws, area=area, title=title, status="open",
+                             note="", created_at=stamp))
+    s.add(AppSetting(key=key, value=_ts(_now())))
+    s.commit()
+
+
+def _week_core(s, ws: str, grid: dict | None = None) -> dict:
+    """Hours/active-share/checkpoints/habit% for one week (counted sessions)."""
+    dates = _week_dates(ws)
+    rows = (s.query(WorkSession)
+            .filter(WorkSession.date >= dates[0], WorkSession.date <= dates[-1]).all())
+    counted = [w for w in rows if _is_counted(w)]
+    minutes = {a: 0.0 for a in AREAS}
+    by_mode = {a: {m: 0.0 for m in MODES} for a in AREAS}
+    active = 0.0
+    for w in counted:
+        m = w.actual_minutes or 0
+        minutes[w.area] += m
+        if w.mode in MODES:
+            by_mode[w.area][w.mode] += m
+        if _is_active(w):
+            active += m
+    total = sum(minutes.values())
+    cps = s.query(Checkpoint).filter(Checkpoint.week_start == ws).all()
+    grid = grid if grid is not None else _habits_for_dates(s, dates)
+    return {"week_start": ws, "minutes": minutes, "by_mode": by_mode,
+            "total_minutes": round(total, 2), "active_minutes": round(active, 2),
+            "active_share": round(active / total, 3) if total else None,
+            "checkpoints": cps,
+            "checkpoints_met": sum(c.status == "done" for c in cps),
+            "checkpoints_partial": sum(c.status == "partial" for c in cps),
+            "checkpoints_total": len(cps),
+            # None for a week with no sessions at all (e.g. before the tracker
+            # existed) — an empty week would otherwise read as ~33% from the
+            # vacuously-met review habit.
+            "habit_pct": _habit_pct(grid) if rows else None, "grid": grid,
+            "uncounted_minutes": round(sum((w.actual_minutes or 0) for w in rows
+                                           if w.ended_at and not _is_counted(w)
+                                           and not w.aborted), 2)}
+
+
+@app.get("/api/week")
+def week_view(start: str | None = None, s=Depends(db)):
+    """Week screen: per-area counted minutes vs target + pace, active share,
+    checkpoints, 5×7 habit grid, mistakes, review state, past 8 weeks. Any
+    date is normalised to its ISO Monday. (The old week.yaml payload moved to
+    GET /api/week/plan.)"""
+    _reconcile_sessions(s)
+    tdy = today()
+    ws = _week_start(_norm_date(start, "start") or tdy)
+    _maybe_seed_checkpoints(s, ws)
+    dates = _week_dates(ws)
+    days_elapsed = 0 if tdy < dates[0] else 7 if tdy > dates[-1] else \
+        (dt.date.fromisoformat(tdy) - dt.date.fromisoformat(ws)).days + 1
+    core = _week_core(s, ws)
+    targets = _targets(s)
+    areas = [{"area": a, "label": AREA_LABELS[a], "minutes": round(core["minutes"][a], 2),
+              "target_hours": targets[a], "target_minutes": targets[a] * 60,
+              "pace_minutes": round(targets[a] * 60 * days_elapsed / 7, 1),
+              "by_mode": {m: round(v, 2) for m, v in core["by_mode"][a].items()}}
+             for a in AREAS]
+    mistakes = (s.query(Mistake).filter(Mistake.date >= dates[0], Mistake.date <= dates[-1])
+                .order_by(Mistake.date, Mistake.id).all())
+    cats: dict[str, int] = {}
+    for m in mistakes:
+        cats[m.category] = cats.get(m.category, 0) + 1
+    review = s.get(WeekReview, ws)
+    open_cps = [c.id for c in core["checkpoints"] if c.status == "open"]
+    prev = _shift(ws, -7)
+    prev_has_cps = s.query(Checkpoint).filter(Checkpoint.week_start == prev).count() > 0
+    past = []
+    for i in range(1, PAST_WEEKS + 1):
+        pw = _week_core(s, _shift(ws, -7 * i))
+        past.append({"week_start": pw["week_start"],
+                     "hours": round(pw["total_minutes"] / 60, 2),
+                     "active_pct": pw["active_share"],
+                     "checkpoints_met": pw["checkpoints_met"],
+                     "checkpoints_total": pw["checkpoints_total"],
+                     "habit_pct": pw["habit_pct"]})
+    grid = core["grid"]
+    return {
+        "week_start": ws, "week_end": dates[-1], "dates": dates, "today": tdy,
+        **{k: v for k, v in _iso(ws).items() if k != "weekday"},
+        "days_elapsed": days_elapsed,
+        "areas": areas,
+        "total_minutes": core["total_minutes"],
+        "target_total_minutes": sum(targets.values()) * 60,
+        "pace_total_minutes": round(sum(targets.values()) * 60 * days_elapsed / 7, 1),
+        "uncounted_minutes": core["uncounted_minutes"],
+        "active": {"minutes": core["active_minutes"], "share": core["active_share"],
+                   "target_share": 0.6},
+        "checkpoints": [c.as_dict() for c in sorted(core["checkpoints"],
+                                                    key=lambda c: c.id)],
+        "checkpoints_locked": _prev_week_unreviewed(s, ws),
+        "habits": {"dates": dates,
+                   "rows": [{"key": k, "label": HABIT_LABELS[k],
+                             "required": k in REQUIRED_HABITS,
+                             "days": [{"date": d, "status": h["status"],
+                                       "detail": h["detail"]}
+                                      for d in dates for h in grid[d] if h["key"] == k]}
+                            for k in HABIT_LABELS],
+                   "pct": core["habit_pct"]},
+        "mistakes": [m.as_dict() for m in mistakes],
+        "mistake_categories": dict(sorted(cats.items(), key=lambda kv: (-kv[1], kv[0]))),
+        "review": {"done": review is not None,
+                   "completed_at": review.completed_at if review else None,
+                   "notes": review.notes if review else "",
+                   "open_checkpoints": open_cps,
+                   "can_complete": not open_cps},
+        "prev_week": {"week_start": prev, "has_checkpoints": prev_has_cps,
+                      "review_done": s.get(WeekReview, prev) is not None},
+        "past_weeks": past,
+    }
+
+
+class TargetIn(BaseModel):
+    hours: float
+
+    @field_validator("hours")
+    @classmethod
+    def _hours(cls, v):
+        if not 0 <= v <= 100:
+            raise ValueError("hours must be between 0 and 100")
+        return v
+
+
+@app.get("/api/targets")
+def get_targets(s=Depends(db)):
+    return _targets(s)
+
+
+@app.put("/api/targets/{area}")
+def put_target(area: str, body: TargetIn, s=Depends(db)):
+    if area not in AREAS:
+        raise HTTPException(404, f"area must be one of {', '.join(AREAS)}")
+    row = s.get(WeeklyTarget, area)
+    if row:
+        row.hours = body.hours
+    else:
+        s.add(WeeklyTarget(area=area, hours=body.hours))
+    s.commit()
+    return _targets(s)
+
+
+def _check_area(v):
+    if v is not None and v not in AREAS:
+        raise ValueError(f"area must be one of {', '.join(AREAS)}")
+    return v
+
+
+class CheckpointIn(BaseModel):
+    title: str
+    area: str | None = None
+    week_start: str | None = None
+    note: str | None = None
+
+    @field_validator("title")
+    @classmethod
+    def _title(cls, v):
+        v = v.strip()
+        if not 1 <= len(v) <= 200:
+            raise ValueError("title must be 1–200 characters")
+        return v
+
+    _area = field_validator("area")(classmethod(lambda cls, v: _check_area(v)))
+
+    @field_validator("note")
+    @classmethod
+    def _note(cls, v):
+        return _clean_text(v, "note", 1000)
+
+
+class CheckpointPatch(BaseModel):
+    title: str | None = None
+    status: str | None = None
+    note: str | None = None
+    area: str | None = None
+
+    @field_validator("title")
+    @classmethod
+    def _title(cls, v):
+        if v is None:
+            return v
+        v = v.strip()
+        if not 1 <= len(v) <= 200:
+            raise ValueError("title must be 1–200 characters")
+        return v
+
+    @field_validator("status")
+    @classmethod
+    def _status(cls, v):
+        if v is not None and v not in CHECKPOINT_STATUSES:
+            raise ValueError(f"status must be one of {', '.join(CHECKPOINT_STATUSES)}")
+        return v
+
+    _area = field_validator("area")(classmethod(lambda cls, v: _check_area(v)))
+
+    @field_validator("note")
+    @classmethod
+    def _note(cls, v):
+        return None if v is None else _clean_text(v, "note", 1000)
+
+
+@app.post("/api/checkpoints", status_code=201)
+def create_checkpoint(body: CheckpointIn, s=Depends(db)):
+    ws = _week_start(_norm_date(body.week_start, "week_start") or today())
+    if _prev_week_unreviewed(s, ws):
+        raise HTTPException(409, f"review the week of {_shift(ws, -7)} before "
+                                 "setting this week's checkpoints")
+    if body.area and s.query(Checkpoint).filter(
+            Checkpoint.week_start == ws, Checkpoint.area == body.area
+    ).count() >= MAX_CHECKPOINTS_PER_AREA:
+        raise HTTPException(409, f"at most {MAX_CHECKPOINTS_PER_AREA} checkpoints "
+                                 "per area per week")
+    c = Checkpoint(week_start=ws, area=body.area, title=body.title, status="open",
+                   note=body.note or "", created_at=_ts(_now()))
+    s.add(c)
+    s.commit()
+    return c.as_dict()
+
+
+@app.patch("/api/checkpoints/{cid}")
+def patch_checkpoint(cid: int, body: CheckpointPatch, s=Depends(db)):
+    c = s.get(Checkpoint, cid)
+    if not c:
+        raise HTTPException(404, "no such checkpoint")
+    for f in ("title", "status", "note"):
+        v = getattr(body, f)
+        if v is not None:
+            setattr(c, f, v)
+    if "area" in body.model_fields_set:
+        c.area = body.area
+    s.commit()
+    return c.as_dict()
+
+
+@app.delete("/api/checkpoints/{cid}")
+def delete_checkpoint(cid: int, s=Depends(db)):
+    c = s.get(Checkpoint, cid)
+    if not c:
+        raise HTTPException(404, "no such checkpoint")
+    s.delete(c)
+    s.commit()
+    return {"deleted": cid}
+
+
+class WeekReviewIn(BaseModel):
+    week_start: str
+    notes: str
+
+    @field_validator("notes")
+    @classmethod
+    def _notes(cls, v):
+        v = v.strip()
+        if len(v) < MIN_REVIEW_NOTES_CHARS:
+            raise ValueError(f"notes must be at least {MIN_REVIEW_NOTES_CHARS} characters")
+        if len(v) > 5000:
+            raise ValueError("notes must be at most 5000 characters")
+        return v
+
+
+@app.post("/api/week/review")
+def week_review(body: WeekReviewIn, s=Depends(db)):
+    """Sunday review: every checkpoint of the week must be marked (non-open).
+    Re-submitting updates the notes (completed_at keeps the first stamp)."""
+    ws = _week_start(_norm_date(body.week_start, "week_start"))
+    still_open = (s.query(Checkpoint)
+                  .filter(Checkpoint.week_start == ws, Checkpoint.status == "open")
+                  .order_by(Checkpoint.id).all())
+    if still_open:
+        return JSONResponse(status_code=409, content={
+            "detail": "mark every checkpoint before reviewing the week",
+            "open_checkpoints": [c.as_dict() for c in still_open]})
+    row = s.get(WeekReview, ws)
+    if row:
+        row.notes = body.notes
+    else:
+        row = WeekReview(week_start=ws, completed_at=_ts(_now()), notes=body.notes)
+        s.add(row)
+    s.commit()
+    return {"week_start": ws, "completed_at": row.completed_at, "notes": row.notes}
+
+
+class MistakeIn(BaseModel):
+    what: str
+    why: str | None = None
+    category: str | None = None
+    area: str | None = None
+    date: str | None = None
+
+    @field_validator("what")
+    @classmethod
+    def _what(cls, v):
+        v = v.strip()
+        if not 3 <= len(v) <= 500:
+            raise ValueError("what must be 3–500 characters")
+        return v
+
+    @field_validator("why")
+    @classmethod
+    def _why(cls, v):
+        return _clean_text(v, "why", 1000)
+
+    @field_validator("category")
+    @classmethod
+    def _cat(cls, v):
+        return _clean_text(v, "category", 40).lower() or "other"
+
+    _area = field_validator("area")(classmethod(lambda cls, v: _check_area(v)))
+
+
+@app.post("/api/mistakes", status_code=201)
+def create_mistake(body: MistakeIn, s=Depends(db)):
+    m = Mistake(date=_norm_date(body.date, "date") or today(), area=body.area,
+                what=body.what, why=body.why or "", category=body.category or "other",
+                created_at=_ts(_now()))
+    s.add(m)
+    s.commit()
+    return m.as_dict()
+
+
+@app.get("/api/mistakes")
+def list_mistakes(from_: str | None = Query(None, alias="from"),
+                  to: str | None = None, s=Depends(db)):
+    to = _norm_date(to, "to") or today()
+    from_ = _norm_date(from_, "from") or _shift(to, -6)
+    rows = (s.query(Mistake).filter(Mistake.date >= from_, Mistake.date <= to)
+            .order_by(Mistake.date.desc(), Mistake.id.desc()).all())
+    return [m.as_dict() for m in rows]
+
+
+@app.delete("/api/mistakes/{mid}")
+def delete_mistake(mid: int, s=Depends(db)):
+    m = s.get(Mistake, mid)
+    if not m:
+        raise HTTPException(404, "no such mistake")
+    s.delete(m)
+    s.commit()
+    return {"deleted": mid}
 
 
 # Serve the built frontend (production). Mounted LAST so every /api route above

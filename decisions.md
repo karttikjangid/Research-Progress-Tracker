@@ -137,3 +137,14 @@ Scope was exactly the three findings C1, H1, H2 from review_report.md — no MED
   a real bug, not a hypothetical. The original decision's rationale was
   avoiding an unneeded surface, not a load-bearing constraint. Full detail
   and verification in SESSION_LOG.md.
+
+## 2026-12-03 time-tracker redesign, step 1 (backend)
+- Streak-day rule REPLACED: clean day = ≥1 counted session (ended + area + recall) AND every finished session has a recall AND review queue clear (due count 0 for that date) AND one unbroken ≥50-min block. timer_honored / failed_final / overdue>2 no longer gate it. Grace token logic unchanged; past day_log rows not recomputed; day_log.timer_honored still populated.
+- Working time = (end − start) − pauses, server-side; stored in actual_minutes. Ending while paused ends at the pause time.
+- Idle rule server-enforced: anchor = max(start, last check-in, last resume); >95 min → idle pause backdated to anchor+90. Applied lazily on every session/today/week read.
+- kind="work" sessions are exempt from the 6 h abort sweep; one paused >6 h is auto-ended (not aborted) at its pause time.
+- Recall floor = 60 stripped chars (not "3 lines"). Counted requires recall; recall only after end, editable.
+- Session delete allowed iff not counted or < 5 working minutes.
+- GET /api/week now serves the Week view; the week.yaml payload moved to GET /api/week/plan.
+- Checkpoint gate: week W checkpoints (including auto-seeded placeholders) blocked while W−1 has checkpoints and no week_review. Max 3 per area per week. Placeholders seeded once per week (app_setting marker).
+- The verbal drill is optional: "verbal MISSED" removed from the day-close line.
