@@ -59,7 +59,7 @@ export default function TodayV2({ closed, onStreakChange }) {
       <div className="tv2-head">
         <span>{shortDate(data.date)}</span><span className="tv2-dot">·</span>
         <span>WEEK {data.iso_week}</span><span className="tv2-dot">·</span>
-        <span><b>{hm(data.total_minutes)}</b> / {hm(data.target_total_minutes)} today</span><span className="tv2-dot">·</span>
+        <span><b>{hm(data.total_minutes)}</b> today</span><span className="tv2-dot">·</span>
         <span className="tv2-streak" title={`Clean-day streak (best ${data.streak?.longest_streak ?? 0})`}>🔥 {streakN}</span>
         {closed && <span className="tv2-closed">file closed — new sessions still log, today’s verdict is filed</span>}
         {err && <span className="tv2-stale" title={err}>offline — showing last data</span>}
@@ -70,7 +70,7 @@ export default function TodayV2({ closed, onStreakChange }) {
           defaults={last ? { area: last.area, mode: last.mode } : null} />
         <div className="tv2-side">
           <HabitsCard habits={data.habits} clean={data.clean_day} />
-          <AreaBars byArea={data.by_area} total={data.total_minutes} target={data.target_total_minutes}
+          <AreaBars byArea={data.by_area} total={data.total_minutes}
             uncounted={data.uncounted_minutes} />
         </div>
       </div>

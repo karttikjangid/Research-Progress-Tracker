@@ -10,7 +10,7 @@ import PastWeeks from './components/week/PastWeeks'
 import { addDays, dayMonth, errText, hrs, isWeekend, mondayOf } from './components/week/fmt'
 import './week.css'
 
-// WEEK — this week's hours per area against target and pace, checkpoints, the
+// WEEK — this week's hours per area (measured, no targets), checkpoints, the
 // habit grid, the mistake log and the Sunday review, then past weeks and the
 // streak heatmap. Everything comes from GET /api/week?start= and is refetched
 // after every change; the client never computes hours itself.
@@ -65,7 +65,6 @@ export default function Week({ closed, streak }) {
   }
 
   const total = data.total_minutes
-  const behind = data.days_elapsed > 0 && data.days_elapsed < 7 && total < data.pace_total_minutes - 6
   const review = (
     <WeekReview key={data.week_start} data={data} open={open} onToggle={toggleReview} onChanged={onReviewChanged} />
   )
@@ -87,18 +86,13 @@ export default function Week({ closed, streak }) {
         </div>
         <div className="wk-total">
           <span className="wk-total-n">{hrs(total)}</span>
-          <span className="wk-total-of"> / {hrs(data.target_total_minutes)}</span>
-          {data.days_elapsed > 0 && data.days_elapsed < 7 && (
-            <span className={`wk-total-pace ${behind ? 'behind' : 'ahead'}`}>
-              pace {hrs(data.pace_total_minutes)} by today
-            </span>
-          )}
+          <span className="wk-total-of"> this week</span>
         </div>
       </header>
       {error && <div className="s-err wk-err-row" role="alert">{error}</div>}
 
       <div className="wk-top">
-        <AreaHours data={data} onChanged={load} />
+        <AreaHours data={data} />
         <Checkpoints data={data} onChanged={load} onGoPrevReview={goPrevReview} />
       </div>
 
