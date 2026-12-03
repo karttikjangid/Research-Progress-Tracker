@@ -1221,9 +1221,13 @@ def _summary(s, date: str) -> str:
 
 
 def _ping(line: str) -> bool:
-    """Telegram if configured (10s), public_log.md otherwise. Never raises."""
+    """Append the day-close line to public_log.md. Never raises.
+
+    Telegram delivery is disabled (owner doesn't use it, 2026-12-03). The code
+    is kept behind GATEKEEPER_TELEGRAM=1 so it can be re-enabled without a diff.
+    """
     token, chat = os.getenv("TELEGRAM_BOT_TOKEN"), os.getenv("TELEGRAM_CHAT_ID")
-    if token and chat:
+    if os.getenv("GATEKEEPER_TELEGRAM") == "1" and token and chat:
         try:
             r = requests.post(f"https://api.telegram.org/bot{token}/sendMessage",
                               json={"chat_id": chat, "text": line}, timeout=10)

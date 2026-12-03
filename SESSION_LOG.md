@@ -1244,3 +1244,13 @@ through `_chat_nvidia`:
 `enable_thinking` special case at llm.py:214 is still keyed to the retired super model. It's
 harmless, and Ultra returned clean verdicts without it. Tests: 156 passed.
 **Owner action:** on Render set EVAL_MODEL=nvidia/nemotron-3-ultra-550b-a55b (or delete it).
+
+## 2026-12-03 — Telegram ping disabled
+- Owner doesn't use Telegram. `_ping()` in backend/main.py now only appends to public_log.md; the Telegram branch runs only if `GATEKEEPER_TELEGRAM=1` (kept, not deleted, so re-enabling is an env flag, not a code change).
+- Verified: full backend suite 156 passed.
+
+## 2026-12-03 — Git allowed (owner decision)
+- Owner lifted the no-git rule. Changed: `.claude/settings.local.json` (removed git denies; kept deny on `git push --force`/`-f` and `git clean` as safety), `~/.claude/settings.json` autoMode (removed the two no-git soft-deny rules for this repo, cleaned the matching environment notes), CLAUDE.md (no-git sections replaced with feature-branch + one-commit-per-verified-step rules; repo is public so never commit .env/data/recordings).
+- Backups of both settings files before the edit: scratchpad `settings.local.json.bak`, `user-settings.json.bak`.
+- Verified .gitignore already covers .env, data/, *.db, logs/, backups/, public_log.md.
+- REDESIGN_PLAN.md updated: branch `redesign/time-tracker`, subagents in worktrees, commit per verified step, no push without owner OK.

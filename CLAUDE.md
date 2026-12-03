@@ -7,14 +7,14 @@ to be cautious about. You have full authority over features, design,
 architecture, dependencies, and schema changes. Decide, document why,
 and keep going.
 
-This is safe because of one boundary that never moves: **everything
-stays as an uncommitted local diff.** No git add/commit/push/checkout/
-stash/reset/merge/rebase, ever — enforced in settings.json, and don't
-attempt it even if something would technically let you. Because nothing
-gets committed, nothing here is unrecoverable — a `git checkout .` undoes
-the whole session if I don't like it. That's what makes full freedom the
-right call instead of a risky one. Don't under-build because you're
-worried about being wrong. Worry about being undocumented instead.
+**Git is allowed (rule changed 2026-12-03).** Work on a feature branch,
+never directly on `main` or the default branch, and commit in small,
+reviewable steps so any one change can be reverted. Worktrees for
+subagents are fine. Never force-push, never `git clean`, never rewrite
+history that's already pushed. The repo is PUBLIC on GitHub: never commit
+`.env`, `data/`, audio, transcripts, or anything personal, and only push
+when the step is tested. Don't under-build because you're worried about
+being wrong. Worry about being undocumented instead.
 
 The one real exception: if something is genuinely blocked by a missing
 credential, API key, or external account you don't have access to, log
@@ -96,9 +96,9 @@ flow, not by reading the code.
 2. **Fix one thing at a time.** After each fix, verify it in the actual running
    app via the browser — don't declare something fixed because the code
    compiles.
-3. **No git.** Never run `git add`, `commit`, `push`, `checkout`, `stash`,
-   `reset`, `merge`, or `rebase`. Everything stays as an uncommitted working
-   diff.
+3. **Git on a feature branch.** One commit per verified step (tests green +
+   browser-checked). No force-push, no `git clean`, no commits of `.env`,
+   `data/`, or personal recordings/transcripts.
 4. **Log everything, not just bugs.** Every decision — a new dependency,
    a schema change, a design call — gets a SESSION_LOG.md entry: what you
    decided, why, and what you verified. This log is the only way I'll
