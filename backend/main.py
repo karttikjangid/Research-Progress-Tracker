@@ -2222,6 +2222,8 @@ def history(s=Depends(db)):
 # ROADMAP tab shows a clean "no roadmap on file" state instead of an error.
 def _roadmap_json() -> dict:
     path = Path(os.getenv("ROADMAP_PATH", str(ROOT / "roadmap.json")))
+    if not path.exists():  # e.g. a stale ROADMAP_PATH left in a host dashboard
+        path = ROOT / "roadmap.json"
     try:
         return json.loads(path.read_text(encoding="utf-8"))
     except (FileNotFoundError, ValueError):

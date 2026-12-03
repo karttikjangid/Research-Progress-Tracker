@@ -1,0 +1,435 @@
+{
+  "meta": {
+    "owner": "Kartik",
+    "label": "Eight-week roadmap",
+    "window": "2026-12-07 to 2027-01-31",
+    "goal": "Machine learning engineering with systems depth: the person who can make a model train, run cheaply and stay measurable.",
+    "definition_of_done_per_ticket": "Three tests for every topic: DERIVE it on paper without notes; BUILD it from scratch without AI-written code; DEFEND it — explain every choice in your own project when questioned. Locked 3 Dec 2026: changes only at the two checkpoints, and only on measured results.",
+    "daily_template": {
+      "dsa": "14 h/week: 2 hours a day, timed, plus one full timed contest every Sunday",
+      "ml_depth": "16 h/week: one topic block per week, ending in a Saturday exit test",
+      "project": "16 h/week: one milestone every two weeks",
+      "core_cs": "Out of the weekly plan. One revision week before the first interview drive.",
+      "where_it_runs": "MacBook (M5, 16 GB) for writing and testing code; Kaggle GPUs for feature extraction and all official numbers"
+    },
+    "rules": {
+      "plan_changes": "No plan changes between checkpoints. A change needs a measured reason, such as two failed exit tests. A new idea or a bad day is not one.",
+      "checkpoints": "Sunday 20 December and Sunday 3 January. Look at three numbers only: contest results, exit tests passed, project milestone hit or missed.",
+      "ai_usage": "Project: AI tools may write plotting and data loading only. Everything else is your own code.",
+      "new_commitments": "No new courses, competitions or applications beyond the fixed dates.",
+      "banned_this_window": [
+        "Kubernetes curriculum",
+        "Kaggle competitions",
+        "Older linear algebra and probability plans",
+        "New courses, competitions or applications beyond the fixed dates"
+      ]
+    }
+  },
+  "phases": [
+    {
+      "id": "P",
+      "name": "Project — Bits, frames or tokens",
+      "window": "2026-12-07 to 2027-01-31",
+      "note": "For frozen V-JEPA 2 ViT-L, at the same cost saving, which hurts motion understanding first: lower precision, fewer frames, or fewer tokens? And does appearance survive longer? Control: DINOv2 frame by frame. Data: Something-Something v2 (publish code and numbers, not clips). Measures: opposite-action motion probe (chance 50%, from 'Chirality in Action'), a single-frame appearance task, agreement with full precision, and cost (weight size, peak memory, attention ops, Kaggle GPU time). September scores (reversed/shuffled clips) stay as a second instrument. You write yourself: simulated low-precision layers for weights and activations with three calibration methods, a block-sensitivity sweep, token merging, frame subsampling, a feature cache, the probe trainer and the statistics.",
+      "exit_exam": "Re-derive every number and explain every function with no AI open, from a clean rerun. If something breaks: (1) dataset or splits fail → build 10–16 opposite-action pairs from label names, cap at ~4,000 clips; (2) 4-bit changes nothing → that is the finding ('cut bits before frames'), push one step lower and report agreement and block sensitivity; (3) out of time → drop the second encoder and token merging, bits vs frames still answers the question.",
+      "tickets": [
+        {
+          "id": "P1",
+          "topic": "Weeks 1–2: baseline, feature cache, motion probe",
+          "subtopics": [
+            "Something-Something v2 access (licence form)",
+            "Full-precision V-JEPA 2 baseline at 16 frames",
+            "Feature cache so each setting is computed once",
+            "Opposite-action motion probe + probe trainer"
+          ],
+          "deadline": "2026-12-20",
+          "code_proof": "Your motion accuracy lands within about 3 points of the published 85.4."
+        },
+        {
+          "id": "P2",
+          "topic": "Weeks 3–4: low-precision layers and the precision grid",
+          "subtopics": [
+            "Simulated low-precision layer for weights",
+            "Simulated low-precision layer for activations",
+            "Three calibration methods",
+            "Block-sensitivity sweep",
+            "Precision grid"
+          ],
+          "deadline": "2027-01-03",
+          "code_proof": "Unit tests pass, and your 8-bit weights run agrees with full precision on about 98% of predictions.",
+          "reconstruction_gate": "Why scale weights per channel but activations per tensor, and what breaks if you swap them? Your low precision is simulated: what would differ with real 8-bit arithmetic, and why did you not measure a speed-up?"
+        },
+        {
+          "id": "P3",
+          "topic": "Weeks 5–6: frames, token merging, precision × frames",
+          "subtopics": [
+            "Frames 16, 8, 4, 2",
+            "Token merging at three levels",
+            "Small precision-by-frames grid",
+            "Motion, appearance and cost for every setting"
+          ],
+          "deadline": "2027-01-17",
+          "code_proof": "Every setting has motion, appearance and cost in one results file, rebuilt by one command.",
+          "reconstruction_gate": "Halving the frames cuts attention cost to a quarter. Derive that, and say why it is not a fair comparison with halving the bits."
+        },
+        {
+          "id": "P4",
+          "topic": "Weeks 7–8: plots, write-up, clean rerun",
+          "subtopics": [
+            "Cost-versus-accuracy plots",
+            "Write-up",
+            "Rerun from a clean copy",
+            "Stretch: a second video encoder"
+          ],
+          "deadline": "2027-01-31",
+          "code_proof": "A clean copy rebuilds every number with one command.",
+          "reconstruction_gate": "Accuracy did not move, but 6% of predictions flipped: which number matters when you deploy, and why? Does a simple classifier on averaged features measure what the model knows, or what the averaging throws away? Re-derive every number and explain every function with no AI open."
+        }
+      ]
+    },
+    {
+      "id": "M",
+      "name": "ML depth — one topic a week",
+      "window": "2026-12-07 to 2027-01-31",
+      "note": "Each week ends with an exit test on Saturday. You move on only if you pass.",
+      "exit_exam": "Pass every Saturday exit test. Two failed exit tests is a measured reason to change the plan at a checkpoint.",
+      "tickets": [
+        {
+          "id": "M1",
+          "topic": "Week 1: backpropagation, loss functions, optimisers",
+          "subtopics": [
+            "Backpropagation",
+            "Loss functions",
+            "Optimisers"
+          ],
+          "resources": [
+            "Bishop, Deep Learning: Foundations and Concepts",
+            "Prince, Understanding Deep Learning",
+            "Karpathy, Neural Networks: Zero to Hero",
+            "Stanford CS231n",
+            "Use as references for this week's topic only, never cover to cover"
+          ],
+          "deadline": "2026-12-12",
+          "code_proof": "Build an MLP in NumPy.",
+          "reconstruction_gate": "Derive backprop for a two-layer network. Derive cross-entropy from maximum likelihood."
+        },
+        {
+          "id": "M2",
+          "topic": "Week 2: CNNs, normalisation, residual connections",
+          "subtopics": [
+            "CNNs",
+            "Normalisation",
+            "Residual connections"
+          ],
+          "resources": [
+            "Bishop, Deep Learning: Foundations and Concepts",
+            "Prince, Understanding Deep Learning",
+            "Karpathy, Neural Networks: Zero to Hero",
+            "Stanford CS231n",
+            "Use as references for this week's topic only, never cover to cover"
+          ],
+          "deadline": "2026-12-19",
+          "code_proof": "Write Conv2D with padding and stride from scratch.",
+          "reconstruction_gate": "Explain why residuals help gradients."
+        },
+        {
+          "id": "M3",
+          "topic": "Week 3: attention and the transformer",
+          "subtopics": [
+            "Self-attention",
+            "Masked attention",
+            "The transformer block"
+          ],
+          "resources": [
+            "Bishop, Deep Learning: Foundations and Concepts",
+            "Prince, Understanding Deep Learning",
+            "Karpathy, Neural Networks: Zero to Hero",
+            "Stanford CS231n",
+            "Use as references for this week's topic only, never cover to cover"
+          ],
+          "deadline": "2026-12-26",
+          "code_proof": "Build self-attention and masked attention from scratch.",
+          "reconstruction_gate": "Trace one token through every layer."
+        },
+        {
+          "id": "M4",
+          "topic": "Week 4: vision transformer, BERT versus GPT",
+          "subtopics": [
+            "Vision transformer",
+            "BERT vs GPT",
+            "Masking in the three transformer families"
+          ],
+          "resources": [
+            "Bishop, Deep Learning: Foundations and Concepts",
+            "Prince, Understanding Deep Learning",
+            "Karpathy, Neural Networks: Zero to Hero",
+            "Stanford CS231n",
+            "Use as references for this week's topic only, never cover to cover"
+          ],
+          "deadline": "2027-01-02",
+          "code_proof": "Train a small vision transformer.",
+          "reconstruction_gate": "Explain the three transformer families and their masking."
+        },
+        {
+          "id": "M5",
+          "topic": "Week 5: classical ML math",
+          "subtopics": [
+            "Linear and logistic regression in matrix form",
+            "L1 vs L2",
+            "Entropy and Gini",
+            "k-means"
+          ],
+          "resources": [
+            "Bishop, Deep Learning: Foundations and Concepts",
+            "Prince, Understanding Deep Learning",
+            "Karpathy, Neural Networks: Zero to Hero",
+            "Stanford CS231n",
+            "Use as references for this week's topic only, never cover to cover"
+          ],
+          "deadline": "2027-01-09",
+          "reconstruction_gate": "Linear and logistic regression in matrix form, L1 versus L2, entropy and Gini by hand, why the mean is the k-means centroid."
+        },
+        {
+          "id": "M6",
+          "topic": "Week 6: self-supervised learning",
+          "subtopics": [
+            "Contrastive",
+            "Distillation",
+            "Masked",
+            "JEPA"
+          ],
+          "resources": [
+            "Bishop, Deep Learning: Foundations and Concepts",
+            "Prince, Understanding Deep Learning",
+            "Karpathy, Neural Networks: Zero to Hero",
+            "Stanford CS231n",
+            "Use as references for this week's topic only, never cover to cover"
+          ],
+          "deadline": "2027-01-16",
+          "reconstruction_gate": "Explain contrastive, distillation, masked and JEPA methods, and how each avoids collapse."
+        },
+        {
+          "id": "M7",
+          "topic": "Week 7: making models cheaper",
+          "subtopics": [
+            "Quantization",
+            "LoRA",
+            "Distillation",
+            "Mixed precision",
+            "Attention cost"
+          ],
+          "resources": [
+            "Bishop, Deep Learning: Foundations and Concepts",
+            "Prince, Understanding Deep Learning",
+            "Karpathy, Neural Networks: Zero to Hero",
+            "Stanford CS231n",
+            "Use as references for this week's topic only, never cover to cover"
+          ],
+          "deadline": "2027-01-23",
+          "reconstruction_gate": "Quantization, LoRA, distillation, mixed precision and attention cost — this week feeds the project write-up."
+        },
+        {
+          "id": "M8",
+          "topic": "Week 8: statistics for evaluation, mock interviews",
+          "subtopics": [
+            "Intervals and tests used in your paper",
+            "Two full mock interviews"
+          ],
+          "resources": [
+            "Bishop, Deep Learning: Foundations and Concepts",
+            "Prince, Understanding Deep Learning",
+            "Karpathy, Neural Networks: Zero to Hero",
+            "Stanford CS231n",
+            "Use as references for this week's topic only, never cover to cover"
+          ],
+          "deadline": "2027-01-30",
+          "reconstruction_gate": "Explain every interval and test in your own paper. Two full mock interviews."
+        }
+      ]
+    },
+    {
+      "id": "D",
+      "name": "DSA — 2 hours a day + Sunday contest",
+      "window": "2026-12-07 to 2027-01-31",
+      "note": "Daily, timed. Medium problems first, hard ones from week 3. Work through the topics in this order. Target: off-campus roles at firms such as Media.net, Trilogy, Rippling and startups (medium to hard DSA). The 14 hours is a judgment; the Sunday contests are how you find out.",
+      "exit_exam": "Eight Sunday contests with rank and unsolved problems recorded. Their results are one of the three numbers read at each checkpoint.",
+      "tickets": [
+        {
+          "id": "D1",
+          "topic": "Arrays and hashing"
+        },
+        {
+          "id": "D2",
+          "topic": "Two pointers and sliding window"
+        },
+        {
+          "id": "D3",
+          "topic": "Binary search"
+        },
+        {
+          "id": "D4",
+          "topic": "Stacks and queues"
+        },
+        {
+          "id": "D5",
+          "topic": "Trees"
+        },
+        {
+          "id": "D6",
+          "topic": "Graphs"
+        },
+        {
+          "id": "D7",
+          "topic": "Dynamic programming"
+        },
+        {
+          "id": "D8",
+          "topic": "Heaps and greedy"
+        },
+        {
+          "id": "D9",
+          "topic": "Mixed hard sets"
+        },
+        {
+          "id": "D10",
+          "topic": "Sunday contests (8)",
+          "subtopics": [
+            "13 Dec",
+            "20 Dec",
+            "27 Dec",
+            "3 Jan",
+            "10 Jan",
+            "17 Jan",
+            "24 Jan",
+            "31 Jan",
+            "Each one: record your rank and what you could not solve"
+          ],
+          "deadline": "2027-01-31"
+        }
+      ]
+    },
+    {
+      "id": "K",
+      "name": "Checkpoints",
+      "window": "2026-12-20 to 2027-01-03",
+      "note": "The only moments the plan may change, and only on measured results.",
+      "tickets": [
+        {
+          "id": "K1",
+          "topic": "Checkpoint 1",
+          "subtopics": [
+            "Contest results so far",
+            "Exit tests passed",
+            "Project milestone hit or missed"
+          ],
+          "deadline": "2026-12-20"
+        },
+        {
+          "id": "K2",
+          "topic": "Checkpoint 2",
+          "subtopics": [
+            "Contest results so far",
+            "Exit tests passed",
+            "Project milestone hit or missed"
+          ],
+          "deadline": "2027-01-03"
+        }
+      ]
+    },
+    {
+      "id": "F",
+      "name": "Fixed dates",
+      "window": "2026-12-03 to 2027-01-31",
+      "note": "Verify each on the official page.",
+      "tickets": [
+        {
+          "id": "F1",
+          "topic": "Request the official transcript and enrolment certificate",
+          "deadline": "2026-12-06"
+        },
+        {
+          "id": "F2",
+          "topic": "Fill in the Something-Something v2 licence form",
+          "subtopics": [
+            "So the data is ready on day 1"
+          ],
+          "deadline": "2026-12-06"
+        },
+        {
+          "id": "F3",
+          "topic": "Get the degree track confirmed in writing",
+          "subtopics": [
+            "Some programmes have eligibility rules tied to degree length — check before applying"
+          ],
+          "deadline": "2026-12-06"
+        },
+        {
+          "id": "F4",
+          "topic": "ETH Zurich summer fellowship application",
+          "deadline": "2026-12-16"
+        },
+        {
+          "id": "F5",
+          "topic": "CERN openlab application",
+          "subtopics": [
+            "Date from a research report, unverified — check the official page"
+          ],
+          "deadline": "2027-01-21"
+        },
+        {
+          "id": "F6",
+          "topic": "Hear back from Summer@EPFL",
+          "subtopics": [
+            "Expected late January"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "N",
+      "name": "After week 8",
+      "window": "2027-02-01 to 2027-04-30",
+      "note": "Expect by end of January: you can derive and build the core of modern ML, one posted study, eight weeks of contest results. By April: a credible candidate for ML engineering internships at product companies and startups. Visible, checkable work matters most, and that takes more than one project.",
+      "tickets": [
+        {
+          "id": "N1",
+          "topic": "February: core CS revision week",
+          "subtopics": [
+            "Operating systems",
+            "Databases",
+            "Networks",
+            "OOP"
+          ]
+        },
+        {
+          "id": "N2",
+          "topic": "February: low-level design, about 15–20 hours",
+          "subtopics": [
+            "Class design",
+            "Schemas"
+          ]
+        },
+        {
+          "id": "N3",
+          "topic": "Applications with later deadlines",
+          "subtopics": [
+            "MBZUAI — 28 February (unverified)",
+            "OIST — 15 April (unverified)"
+          ]
+        },
+        {
+          "id": "N4",
+          "topic": "Send the posted paper to the labs you applied to"
+        },
+        {
+          "id": "N5",
+          "topic": "March–April: interview season",
+          "subtopics": [
+            "DSA rises",
+            "The project becomes your deep-dive answer"
+          ]
+        }
+      ]
+    }
+  ]
+}
