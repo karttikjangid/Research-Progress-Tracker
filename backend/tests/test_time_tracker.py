@@ -146,14 +146,14 @@ def test_work_session_paused_six_hours_is_auto_ended_not_aborted(client, app):
 # ---------- start / 409 / validation ----------
 
 def test_start_409_includes_open_session(client, app):
-    sid = start(client, app, "09:00", area="research", mode="learn")
+    sid = start(client, app, "09:00", area="project", mode="learn")
     at_time(app, T("09:10"))
     r = client.post("/api/sessions/start", json={"area": "dsa", "mode": "practice"})
     assert r.status_code == 409
     body = r.json()
     assert "already running" in body["detail"]
     o = body["open_session"]
-    assert o["id"] == sid and o["area"] == "research"
+    assert o["id"] == sid and o["area"] == "project"
     assert o["started_at"] == "2026-12-01T09:00:00+00:00" and o["working_seconds"] == 600
 
 
@@ -380,15 +380,15 @@ def test_catch_up_closes_session_only_day(client, app):
 # ---------- today payload ----------
 
 def test_today_payload_shape(client, app):
-    work_session(client, app, D, minutes=60, area="research")
+    work_session(client, app, D, minutes=60, area="project")
     sid = start(client, app, "11:00", area="dsa")
     at_time(app, T("11:30"))
     t = client.get("/api/today").json()
     assert t["date"] == D and t["iso_week"] == 49 and t["week_start"] == "2026-11-30"
     assert t["current"]["id"] == sid and t["current"]["working_seconds"] == 1800
     assert len(t["sessions"]) == 2
-    assert t["by_area"]["research"] == {"label": "Research", "minutes": 60.0,
-                                        "target_minutes": round(15 * 60 / 7, 1)}
+    assert t["by_area"]["project"] == {"label": "Project", "minutes": 60.0,
+                                        "target_minutes": round(16 * 60 / 7, 1)}
     assert t["total_minutes"] == 60.0
     assert t["target_total_minutes"] == round(46 * 60 / 7, 1)
     assert t["reviews_due"] == 0 and t["streak"]["current_streak"] == 0
@@ -403,11 +403,11 @@ def test_week_aggregation_pace_and_active_share(client, app):
     work_session(client, app, W, minutes=60, area="dsa", mode="learn", start="08:00")
     work_session(client, app, W, minutes=30, area="dsa", mode="practice",
                  start="10:00")                                  # no cold → passive
-    work_session(client, app, "2026-12-01", minutes=30, area="research",
+    work_session(client, app, "2026-12-01", minutes=30, area="project",
                  mode="practice", cold_attempt="guess", start="08:00")   # active
-    work_session(client, app, "2026-12-01", minutes=30, area="ml_theory",
+    work_session(client, app, "2026-12-01", minutes=30, area="ml_depth",
                  mode="recall", start="10:00")                   # active
-    work_session(client, app, "2026-12-02", minutes=20, area="core_cs",
+    work_session(client, app, "2026-12-02", minutes=20, area="other",
                  start="08:00", recall=None)                     # uncounted
     work_session(client, app, "2026-11-29", minutes=45, area="dsa")   # previous week
     at_time(app, T("12:00", "2026-12-02"))                       # Wed → 3 days elapsed
@@ -418,7 +418,7 @@ def test_week_aggregation_pace_and_active_share(client, app):
     assert a["dsa"]["minutes"] == 90 and a["dsa"]["target_hours"] == 14
     assert a["dsa"]["pace_minutes"] == round(14 * 60 * 3 / 7, 1)
     assert a["dsa"]["by_mode"] == {"learn": 60, "practice": 30, "recall": 0}
-    assert a["core_cs"]["minutes"] == 0 and w["uncounted_minutes"] == 20
+    assert a["other"]["minutes"] == 0 and w["uncounted_minutes"] == 20
     assert w["total_minutes"] == 150
     assert w["active"]["minutes"] == 60 and w["active"]["share"] == 0.4
     assert len(w["habits"]["rows"]) == 5
@@ -448,10 +448,10 @@ def test_targets_editable(client, app):
 def test_checkpoint_placeholders_seed_once(client, app):
     at_time(app, T("12:00"))
     w1 = client.get("/api/week").json()["checkpoints"]
-    assert [c["title"] for c in w1[:2]] == ["1 timed DSA contest",
-                                            "Research: next V-JEPA 2 milestone"]
-    assert len(w1) == 5 and {c["area"] for c in w1} == {
-        "dsa", "research", "ml_theory", "core_cs", "ml_systems"}
+    assert [c["title"] for c in w1[:2]] == [
+        "Sunday timed contest — record rank and what you couldn't solve",
+        "Pass this week's Saturday exit test"]
+    assert len(w1) == 3 and {c["area"] for c in w1} == {"dsa", "ml_depth", "project"}
     assert client.get("/api/week").json()["checkpoints"] == w1       # idempotent
     for c in w1:
         assert client.delete(f"/api/checkpoints/{c['id']}").status_code == 200
@@ -482,7 +482,7 @@ def test_review_gate(client, app):
     prev, cur = "2026-11-23", "2026-11-30"
     at_time(app, T("12:00"))
     cp = client.post("/api/checkpoints", json={"title": "Last week's goal",
-                                               "area": "research",
+                                               "area": "project",
                                                "week_start": prev}).json()
     # previous week has checkpoints and no review → this week is locked
     w = client.get("/api/week").json()
@@ -501,7 +501,7 @@ def test_review_gate(client, app):
     assert r.status_code == 200 and r.json()["week_start"] == prev
     # gate open: this week seeds and accepts checkpoints
     w = client.get("/api/week").json()
-    assert w["checkpoints_locked"] is False and len(w["checkpoints"]) == 5
+    assert w["checkpoints_locked"] is False and len(w["checkpoints"]) == 3
     assert client.post("/api/checkpoints", json={"title": "new"}).status_code == 201
     pw = client.get(f"/api/week?start={prev}").json()
     assert pw["review"]["done"] and pw["review"]["notes"] == notes
@@ -581,7 +581,7 @@ def test_migrations_apply_on_pre_023_db(app, tmp_path):
     assert conn.execute("SELECT area, mode, cold_attempt, recall FROM sessions").fetchone() \
         == (None, None, "", "")
     assert dict(conn.execute("SELECT area, hours FROM weekly_targets")) == {
-        "dsa": 14, "research": 15, "ml_theory": 8, "core_cs": 5, "ml_systems": 4}
+        "dsa": 14, "ml_depth": 16, "project": 16, "other": 0}
     tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     assert {"session_pauses", "checkpoints", "week_reviews", "mistakes"} <= tables
     conn.close()

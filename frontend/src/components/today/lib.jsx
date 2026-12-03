@@ -5,10 +5,9 @@
 
 export const AREAS = [
   ['dsa', 'DSA'],
-  ['research', 'Research'],
-  ['ml_theory', 'ML theory'],
-  ['core_cs', 'Core CS/LLD'],
-  ['ml_systems', 'ML systems'],
+  ['ml_depth', 'ML depth'],
+  ['project', 'Project'],
+  ['other', 'Other'],
 ]
 
 export const MODES = [

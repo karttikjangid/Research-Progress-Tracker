@@ -47,7 +47,10 @@ SESSION_KINDS = ("struggle_timer", "training_arm", "eval_arm", "decode", "verbal
                  "work")
 # Time-tracker redesign (2026-12-03): new-style sessions are kind="work" and
 # carry an area + mode. Legacy kinds keep their planned_minutes contract.
-AREAS = ("dsa", "research", "ml_theory", "core_cs", "ml_systems")
+# Tracks from the owner's eight-week plan (7 Dec 2026 – 31 Jan 2027) plus an
+# "other" bucket for admin (applications, transcripts). Migration 028 remaps
+# the original five areas.
+AREAS = ("dsa", "ml_depth", "project", "other")
 MODES = ("learn", "practice", "recall")
 CHECKPOINT_STATUSES = ("open", "done", "partial", "missed")
 SESSION_MAX_HOURS = 6  # an open session older than this is auto-aborted

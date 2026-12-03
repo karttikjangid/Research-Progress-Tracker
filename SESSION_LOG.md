@@ -1440,3 +1440,9 @@ Session 1 wasn't mine. A quiz on it failed with 503 and it wasn't changed.
 - New ticket IDs deliberately avoid the old A/B/C prefixes: progress is stored per ticket ID in `roadmap_ticket`, so reusing A1/C1 would have shown old "done" marks on new items.
 - Meta: three tests as the standard of proof, the 46-hour week as the operating doctrine, checkpoint rules + stopped items as standing rules. Roadmap.jsx eyebrow now reads `meta.label` ("Eight-week roadmap") instead of a hard-coded "90-day brief".
 - Verified: 203 tests pass (roadmap tests use a fixture, not the real file); live local app at :5173 shows all 6 phases, 35 tickets, 0/35 closed.
+
+## 2026-12-03 — Timer areas follow the new plan (owner choice: "3 tracks + Other")
+- Areas are now DSA / ML depth / Project / Other (Other = admin: applications, transcripts). `db.AREAS`, labels, hidden default targets (14/16/16/0), and week placeholders (Sunday contest, Saturday exit test, project milestone; none for Other) updated; frontend AREAS list updated.
+- Migration 028 remaps anything already logged: research→project, ml_theory/ml_systems→ml_depth, core_cs→other (sessions, checkpoints, mistakes); weekly_targets reseeded. Tested on a copy of the real DB first, then applied to the local real DB on restart (schema 28).
+- The local real DB already had this week's OLD placeholder checkpoints (seeded when the Week tab was opened). They were untouched (open, no notes), so I retitled them to the new placeholders and deleted the duplicate ML-depth one via the API.
+- Tests updated for the new areas (placeholder count 5→3, project target 16h). Suite: 203 passed. Build + lint clean.

@@ -2380,13 +2380,16 @@ def toggle_habit(habit_id: str, body: HabitToggle | None = None, s=Depends(db)):
 # (2026-12-03 redesign, see REDESIGN_PLAN.md). Everything here is computed
 # server-side from sessions + pauses + reviews; the client only displays.
 
-AREA_LABELS = {"dsa": "DSA", "research": "Research", "ml_theory": "ML theory",
-               "core_cs": "Core CS/LLD", "ml_systems": "ML systems"}
-DEFAULT_TARGETS = {"dsa": 14, "research": 15, "ml_theory": 8, "core_cs": 5,
-                   "ml_systems": 4}
-PLACEHOLDER_CHECKPOINTS = [("dsa", "1 timed DSA contest"),
-                           ("research", "Research: next V-JEPA 2 milestone")] + [
-    (a, "Define this week's goal") for a in ("ml_theory", "core_cs", "ml_systems")]
+AREA_LABELS = {"dsa": "DSA", "ml_depth": "ML depth", "project": "Project",
+               "other": "Other"}
+# Targets are no longer shown in the UI (owner: measure only); kept so they
+# can return without a migration. Hours from the eight-week plan.
+DEFAULT_TARGETS = {"dsa": 14, "ml_depth": 16, "project": 16, "other": 0}
+PLACEHOLDER_CHECKPOINTS = [
+    ("dsa", "Sunday timed contest — record rank and what you couldn't solve"),
+    ("ml_depth", "Pass this week's Saturday exit test"),
+    ("project", "Progress on this fortnight's project milestone"),
+]
 MAX_CHECKPOINTS_PER_AREA = 3
 MIN_REVIEW_NOTES_CHARS = 20
 PAST_WEEKS = 8
