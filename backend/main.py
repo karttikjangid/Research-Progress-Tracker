@@ -11,6 +11,7 @@ import json
 import os
 import random
 import re
+import tempfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -785,6 +786,53 @@ def upload_recording(file: UploadFile, s=Depends(db)):
     return _process(r, s)
 
 
+# ---------- dictation (recall-note mic, 2026-12-03 step 4) ----------
+# Speak a recall instead of typing it. Deliberately NOT the recordings
+# pipeline: no recordings row, no audit, no 4:30 minimum, and the audio is
+# never kept — it lives in a temp file only for the length of this request.
+# The transcript goes back to the textarea for the user to edit before saving.
+TRANSCRIBE_MIN_SEC = 3
+TRANSCRIBE_MAX_SEC = 185      # UI auto-stops at 3:00; 5 s slack for container drift
+TRANSCRIBE_MAX_BYTES = 8 * 1024 * 1024   # ~3 min of opus is < 2 MB
+TRANSCRIBE_UNAVAILABLE = "Transcription unavailable — type it instead"
+
+
+@app.post("/api/transcribe")
+def transcribe_dictation(file: UploadFile):
+    data = file.file.read(TRANSCRIBE_MAX_BYTES + 1)
+    if len(data) > TRANSCRIBE_MAX_BYTES:
+        raise HTTPException(413, "audio too large — keep dictation under 3 minutes")
+    if not data:
+        raise HTTPException(400, "empty audio upload")
+    fd, tmp = tempfile.mkstemp(suffix=".webm", prefix="gk-dictation-")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        try:
+            duration = transcribe.probe_duration(tmp)
+        except Exception:
+            raise HTTPException(400, "could not decode audio — try recording again")
+        if duration < TRANSCRIBE_MIN_SEC:
+            raise HTTPException(400, f"too short ({duration:.1f}s) — speak for at "
+                                     f"least {TRANSCRIBE_MIN_SEC} seconds")
+        if duration > TRANSCRIBE_MAX_SEC:
+            raise HTTPException(400, f"too long ({duration:.0f}s) — dictation is "
+                                     "capped at 3 minutes")
+        if not os.getenv("NVIDIA_API_KEY"):
+            raise HTTPException(503, TRANSCRIBE_UNAVAILABLE + " (NVIDIA_API_KEY not set)")
+        try:
+            text = transcribe.transcribe_short(tmp)
+        except Exception as e:  # import, auth, network, ffmpeg — all "unavailable"
+            infra.log.warning("dictation transcription failed: %s", e)
+            raise HTTPException(503, TRANSCRIBE_UNAVAILABLE)
+        return {"text": text, "duration_sec": round(duration, 1)}
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
 @app.get("/api/recordings/{rec_id}")
 def get_recording(rec_id: int, s=Depends(db)):
     """Point lookup by id — lets a client that already knows the id (e.g. from
@@ -1070,6 +1118,7 @@ def _session_view(sess: WorkSession, pauses, now: dt.datetime) -> dict:
         "counted": counted, "active": _is_active(sess),
         "deep": _is_deep(sess, pauses, now),
         "deletable": (not counted) or ws < DELETE_MAX_MINUTES * 60,
+        "quiz": _quiz_of(sess),
         "next_checkin_due_at": None, "auto_pause_at": None,
         "break_seconds": None, "suggested_break_seconds": None,
     })
@@ -1082,6 +1131,13 @@ def _session_view(sess: WorkSession, pauses, now: dt.datetime) -> dict:
         d["break_seconds"] = int(max(0, (now - _parse(op.paused_at)).total_seconds()))
         d["suggested_break_seconds"] = int(ws / 5)   # Flowmodoro: worked ÷ 5
     return d
+
+
+def _quiz_of(sess: WorkSession) -> dict | None:
+    try:
+        return json.loads(sess.quiz) if sess.quiz else None
+    except ValueError:
+        return None
 
 
 def _view(s, sess: WorkSession) -> dict:
@@ -1323,6 +1379,57 @@ def delete_session(sid: int, s=Depends(db)):
     return {"deleted": sid}
 
 
+# ---------- quiz me (optional, never blocking; 2026-12-03 step 4) ----------
+# 2–3 probing questions on a session's recall + one named gap, generated once
+# and stored on the session (sessions.quiz, migration 027). The gap can be
+# turned into tomorrow's spaced-repetition review through the same inert
+# reflection-task path the tastelog sticking point uses.
+QUIZ_GAP_Q = ("Quiz-me flagged this as the likely gap in your recall. Explain "
+              "it now, from memory and in your own words — then reveal to compare.")
+
+
+@app.post("/api/sessions/{sid}/quiz")
+def quiz_session(sid: int, s=Depends(db)):
+    sess = _load_session(s, sid)
+    if not sess.ended_at or not (sess.recall or "").strip():
+        raise HTTPException(409, "write the session's recall first — the quiz "
+                                 "is built from it")
+    if not sess.quiz:   # idempotent: stored once, never regenerated
+        try:
+            quiz = llm.recall_quiz(AREA_LABELS.get(sess.area, "unassigned"),
+                                   sess.mode or sess.kind, sess.recall)
+        except llm.LLMError as e:
+            infra.log.warning("session %s: quiz failed: %s", sid, e)
+            raise HTTPException(503, "Quiz unavailable right now")
+        quiz["gap_review_id"] = None
+        quiz["created_at"] = _ts(_now())
+        sess.quiz = json.dumps(quiz)
+        s.commit()
+    return _view(s, sess)
+
+
+@app.post("/api/sessions/{sid}/quiz/gap", status_code=201)
+def quiz_gap_to_review(sid: int, s=Depends(db)):
+    """Schedule the quiz's named gap as tomorrow's review. Idempotent: a second
+    click returns the same review."""
+    sess = _load_session(s, sid)
+    quiz = _quiz_of(sess)
+    if not quiz or not quiz.get("gap"):
+        raise HTTPException(409, "no quiz on this session yet")
+    rid = quiz.get("gap_review_id")
+    if not (rid and s.get(Review, rid)):
+        qs = "\n".join(f"- {q}" for q in quiz.get("questions", []))
+        context = (f"GAP: {quiz['gap']}\n\nQuiz questions:\n{qs}\n\n"
+                   f"Your recall ({AREA_LABELS.get(sess.area, 'unassigned')}, "
+                   f"{sess.date}):\n{sess.recall}")
+        review = _seed_retrieval_review(s, today(), "QUIZ GAP", quiz["gap"],
+                                        context, QUIZ_GAP_Q)
+        quiz["gap_review_id"] = review.id
+        sess.quiz = json.dumps(quiz)
+        s.commit()
+    return _view(s, sess)
+
+
 # ---------- tastelog (immutable end-of-day consolidation) ----------
 # The end-of-day reflection: what you can explain now that you couldn't this
 # morning (retrieval/consolidation), and the day's hardest sticking point. A
@@ -1355,20 +1462,30 @@ class TasteLogIn(BaseModel):
         return v
 
 
-def _seed_sticking_point_review(s, date: str, text: str):
-    """Turn the day's sticking point into tomorrow's retrieval. It anchors to an
-    inert `reflection` task (invisible in the fan/ticks, exempt from the gated
-    cap, never transitions) purely so the existing FSRS review machinery — due
-    list, reveal, self-grade, chaining — surfaces and schedules it unchanged."""
+def _seed_retrieval_review(s, date: str, label: str, cue_text: str,
+                           artifact: str, question: str) -> Review:
+    """Schedule free text as tomorrow's retrieval. It anchors to an inert
+    `reflection` task (invisible in the fan/ticks, exempt from the gated cap,
+    never transitions) purely so the existing FSRS review machinery — due list,
+    reveal, self-grade, chaining — surfaces and schedules it unchanged. Used by
+    the tastelog sticking point and the quiz-me gap."""
     tomorrow = (dt.date.fromisoformat(date) + dt.timedelta(days=1)).isoformat()
-    cue = text if len(text) <= 100 else text[:99] + "…"
-    t = Task(date=date, title=f"STICKING POINT — {cue}", type="reflection")
-    t.artifact = text
-    t.question = STICKING_POINT_Q
+    cue = cue_text if len(cue_text) <= 100 else cue_text[:99] + "…"
+    t = Task(date=date, title=f"{label} — {cue}", type="reflection")
+    t.artifact = artifact
+    t.question = question
     s.add(t)
     s.flush()  # need t.id for the review
-    s.add(Review(source_task_id=t.id, due_date=tomorrow,
-                 fsrs_card_state=json.dumps(Card().to_dict()), status="due"))
+    r = Review(source_task_id=t.id, due_date=tomorrow,
+               fsrs_card_state=json.dumps(Card().to_dict()), status="due")
+    s.add(r)
+    s.flush()
+    return r
+
+
+def _seed_sticking_point_review(s, date: str, text: str):
+    """Turn the day's sticking point into tomorrow's retrieval."""
+    _seed_retrieval_review(s, date, "STICKING POINT", text, text, STICKING_POINT_Q)
 
 
 @app.post("/api/tastelog", status_code=201)
@@ -2345,6 +2462,7 @@ def today_view(s=Depends(db)):
         "clean_day": {"provisional": clean["clean"], "conditions": clean["conditions"],
                       "grace_available": not _grace_used_this_week(s, date)},
         "reviews_due": _reviews_due_count(s, date),
+        "reflection_written": s.get(TasteLog, date) is not None,
         "streak": _streak_dict(s),
         "idle": {"check_minutes": IDLE_CHECK_MIN, "grace_minutes": IDLE_GRACE_MIN,
                  "deep_block_minutes": DEEP_BLOCK_MIN,

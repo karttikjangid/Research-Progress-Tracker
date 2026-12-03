@@ -347,6 +347,8 @@ class WorkSession(Base):
     cold_attempt: Mapped[str] = mapped_column(Text, default="")
     recall: Mapped[str] = mapped_column(Text, default="")
     last_checkin_at: Mapped[str | None] = mapped_column(String, nullable=True)
+    # migration 027: JSON {"questions": [...], "gap": str, "gap_review_id": int|null}
+    quiz: Mapped[str] = mapped_column(Text, default="")
 
     @validates("area")
     def _v_area(self, _k, new):
@@ -365,7 +367,7 @@ class WorkSession(Base):
                 ("id", "date", "kind", "planned_minutes", "actual_minutes",
                  "started_at", "ended_at", "aborted", "abort_trigger", "notes",
                  "task_id", "area", "mode", "cold_attempt", "recall",
-                 "last_checkin_at")}
+                 "last_checkin_at", "quiz")}
 
 
 class SessionPause(Base):

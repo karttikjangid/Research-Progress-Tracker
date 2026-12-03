@@ -141,6 +141,39 @@
 .tv2-sheet-done { padding: 18px 0 8px; }
 .tv2-sheet-done p { margin: 22px 0 0; }
 
+/* step 4: dictation mic on the recall box */
+.tv2-mic { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 8px; min-height: 26px; font-size: 12px; }
+.tv2-mic-btn { display: inline-flex; align-items: center; gap: 7px; }
+.tv2-mic-ico { width: 8px; height: 8px; border-radius: 50%; background: #93261f; display: inline-block; }
+.tv2-mic-live { display: inline-flex; align-items: center; gap: 8px; font-family: 'Oswald', sans-serif; letter-spacing: .14em; font-size: 12px; color: #93261f; font-variant-numeric: tabular-nums; }
+.tv2-mic-max { color: rgba(36, 31, 21, .5); letter-spacing: .06em; }
+.tv2-mic-cancel { font-size: 12px; color: rgba(36, 31, 21, .6); }
+.tv2-mic-msg { color: #93261f; }
+
+/* step 4: quiz me */
+.tv2-quiz { margin: 8px 0 2px; padding: 10px 14px; border-left: 3px solid #8a7c4e; background: rgba(255, 250, 235, .45); font-size: 13px; line-height: 1.5; text-align: left; }
+.tv2-quiz-h { font-family: 'Oswald', sans-serif; letter-spacing: .16em; font-size: 10.5px; color: rgba(36, 31, 21, .6); }
+.tv2-quiz-qs { margin: 6px 0 0; padding-left: 20px; }
+.tv2-quiz-qs li + li { margin-top: 4px; }
+.tv2-quiz-gap { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-top: 8px; padding-top: 8px; border-top: 1px dashed rgba(36, 31, 21, .3); }
+.tv2-quiz-err { font-size: 12px; color: #93261f; }
+.tv2-sheet-quiz { display: flex; align-items: center; justify-content: center; gap: 10px; flex-wrap: wrap; }
+.tv2-sheet-quiz-hint { font-size: 12px; color: rgba(36, 31, 21, .6); }
+.tv2-sheet-quizbox { margin-top: 16px; }
+.tv2-sheet-quiz-done { margin-top: 18px; }
+
+/* close-of-day dialog (step 4) */
+.tv2-close-sum { font-size: 14px; }
+.tv2-close-total { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; padding-bottom: 10px; border-bottom: 1px dashed rgba(36, 31, 21, .35); }
+.tv2-close-total b { font-family: 'Oswald', sans-serif; font-size: 22px; font-weight: 500; letter-spacing: .04em; }
+.tv2-close-cond { display: grid; grid-template-columns: 22px minmax(0, 1fr) auto; gap: 8px; align-items: baseline; padding: 7px 0; border-bottom: 1px dashed rgba(36, 31, 21, .2); font-size: 13px; }
+.tv2-close-cond .mk { font-weight: 700; color: #93261f; }
+.tv2-close-cond.met .mk { color: #2f6b58; }
+.tv2-close-cond .dt { font-size: 12px; color: rgba(36, 31, 21, .6); text-align: right; }
+.tv2-close-verdict { margin: 10px 0 0; font-family: 'Oswald', sans-serif; letter-spacing: .16em; font-size: 12px; }
+.tv2-close-verdict.ok { color: #2f6b58; }
+.tv2-close-verdict.no { color: #93261f; }
+
 /* reviews + end of day */
 .tv2-reviews .s-card { transform: rotate(.3deg); }
 .tv2-eod { margin-top: 24px; border-top: 2px dashed rgba(233, 223, 198, .3); padding-top: 14px; }

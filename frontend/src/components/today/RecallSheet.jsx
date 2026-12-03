@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { motion } from 'framer-motion'
 import { post } from '../../api'
 import RecallForm from './RecallForm'
+import { QuizButton, QuizView } from './Quiz'
 import { areaLabel, errMsg, hm, modeLabel } from './lib'
 
 // END opens this sheet. The session is NOT ended on click: ending happens on
@@ -16,17 +17,23 @@ export default function RecallSheet({ session, mode = 'end', minChars = 60, onCl
   const [result, setResult] = useState(null)
 
   useEffect(() => {
-    const onKey = (e) => { if (e.key === 'Escape' && !busy && !result) onClose() }
+    const onKey = (e) => {
+      if (e.key !== 'Escape' || busy) return
+      if (result) onDone(); else onClose()
+    }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [busy, result, onClose])
+  }, [busy, result, onClose, onDone])
 
-  // After a counted save, show the stamp briefly, then get out of the way.
+  // After a counted save, show the stamp briefly, then get out of the way —
+  // unless the user reaches for QUIZ ME (hover/focus on the done panel or a
+  // quiz in progress holds the sheet open; DONE closes it).
+  const [hold, setHold] = useState(false)
   useEffect(() => {
-    if (!result) return undefined
-    const id = window.setTimeout(onDone, 1800)
+    if (!result || hold) return undefined
+    const id = window.setTimeout(onDone, 4000)
     return () => window.clearTimeout(id)
-  }, [result, onDone])
+  }, [result, hold, onDone])
 
   const save = (recall) => {
     setBusy('save'); setErr('')
@@ -52,9 +59,20 @@ export default function RecallSheet({ session, mode = 'end', minChars = 60, onCl
         <div className="dk-tab"><span id="tv2-sheet-title">{mode === 'end' ? 'END SESSION · RECALL' : 'WRITE RECALL'}</span><span>{what.toUpperCase()}</span></div>
         <div className="tv2-sheet-body">
           {result ? (
-            <div className="tc tv2-sheet-done">
+            <div className="tc tv2-sheet-done" onMouseEnter={() => setHold(true)} onFocus={() => setHold(true)}>
               <div className="s-bigstamp struck tv2-stamp-green">COUNTED</div>
               <p className="fs14">{hm(result.working_minutes)} of {areaLabel(result.area)} now counts toward today.</p>
+              {result.quiz
+                ? <div className="tv2-sheet-quizbox"><QuizView sessionId={result.id} quiz={result.quiz} onUpdated={setResult} /></div>
+                : (
+                  <p className="tv2-sheet-quiz">
+                    <QuizButton sessionId={result.id} onStart={() => setHold(true)} onQuiz={setResult} />
+                    <span className="tv2-sheet-quiz-hint">optional · 2–3 questions on the gaps in what you just wrote</span>
+                  </p>
+                )}
+              <div className="tv2-sheet-quiz-done">
+                <button className="s-btn tv2-btn-sm" type="button" onClick={onDone}>DONE</button>
+              </div>
             </div>
           ) : (
             <>

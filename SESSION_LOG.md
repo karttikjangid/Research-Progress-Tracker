@@ -1379,3 +1379,57 @@ it doesn't break the streak — the streak only sees days that have a day_log ro
   - No way to undo a filed review → `DELETE /api/week/review/{week_start}` + two-click REOPEN REVIEW button.
   - Days before the first tracked session showed ✗ for session habits → now n/a ("before tracking started"); reviews_clear still computed.
   - Test added: `test_review_opens_saturday_and_can_be_reopened`. Suite: 189 passed.
+
+## 2026-12-03 — Step 4: recall mic, quiz me, close dialog
+
+**1. Speak your recall.** `RecallForm` (used by the END sheet and by "uncounted — add recall" in the session list) has a SPEAK button: MediaRecorder (webm/opus) → `POST /api/transcribe` → transcript appended to the textarea for editing. While recording: blinking red dot, `REC mm:ss / 03:00`, ■ STOP, "discard"; auto-stops at 3:00; clips under 3 s are rejected client-side; then "TRANSCRIBING…". SAVE is disabled while recording/transcribing; typing never is. Failures show one line: 503 → "Transcription unavailable — type it instead."; no mic / permission denied → "Microphone blocked or missing — type it instead."
+- Backend: `POST /api/transcribe` (multipart `file`) → `{text, duration_sec}`. 3 s ≤ duration ≤ 185 s (ffprobe, server-side), ≤ 8 MB. It doesn't create a recordings row or use the 270 s minimum. The upload is written to a `gk-dictation-*` temp file and deleted in `finally`, and the converted WAV is deleted inside `transcribe._recognize`. No NVIDIA_API_KEY, or any Riva/ffmpeg/import error → 503.
+- `transcribe.py`: the ffmpeg→Riva body moved into `_recognize(path)`. `transcribe()` (recordings) still runs silence detection and sets `last_gaps`. The new `transcribe_short()` doesn't.
+
+**2. Quiz me.** Counted rows in the session list have QUIZ ME, and the COUNTED stamp in the END sheet has QUIZ ME too. The result shows inline: 2–3 questions plus "Likely gap", collapsible in the list as "quiz ▾/▴". ADD GAP TO REVIEWS changes to "IN REVIEWS — DUE TOMORROW".
+- Schema: **migration 027** `sessions.quiz TEXT NOT NULL DEFAULT ''`. It stores JSON `{questions, gap, gap_review_id, created_at}`. The session view exposes it parsed as `quiz` (null if none).
+- Endpoints: `POST /api/sessions/{id}/quiz`: 409 if the session isn't ended or has no recall. It's idempotent: a stored quiz is returned with no LLM call. An LLM failure returns 503 "Quiz unavailable right now" and the session is untouched. `POST /api/sessions/{id}/quiz/gap` (201): 409 without a quiz. It's idempotent through `gap_review_id`.
+- `llm.recall_quiz()` goes through `_call`/`_record` with purpose `recall_quiz`. An unparseable reply is recorded as `UNPARSEABLE`. The prompt is in `prompts/recall_quiz.txt`. The gap review goes through `_seed_retrieval_review`, generalised from the sticking-point seeder (which now calls it), so it's an inert reflection task due tomorrow.
+
+**3. Close-the-day dialog.** I rewrote `CloseFileController` (App.jsx) on top of `GET /api/today`. It shows counted time vs. the daily target, the 4 clean-day conditions (✓/✗ + detail) and "CLEAN DAY — 4/4" or "NOT CLEAN — n/4". It warns about each of these, each with a fix button:
+- a running/paused session: END SESSION calls `/end` and notes that the session stays uncounted until it has a recall;
+- N uncounted sessions: ADD RECALL goes to `#todays-sessions`, a new id on SessionList;
+- reviews due: DO N REVIEWS goes to `#learning-reviews`;
+- no reflection: WRITE REFLECTION goes to `#end-of-day` and now also expands that section.
+
+The consequence line is one of: clean → streak N+1; grace → "spends this week's grace day — the streak holds at N"; no grace → "breaks the streak: N → 0". The exhibit rows, free ticks and carry-forward are removed. `CloseFileModal` props changed: `rows`/`tickCount`/`tickTotal` are replaced by `summary`. App bumps a `refreshToken` when the dialog closes, so Today refetches (it used to show a stale running timer after END from the dialog). `/api/today` gained `reflection_written`.
+
+**Tests:** new `backend/tests/test_recall_tools.py` (14), with Riva mocked at `transcribe._offline_recognize` so real ffmpeg conversion runs:
+- transcribe: success (16 kHz WAV sent, temp removed, no recordings row), too short, too long, 10 s accepted (no 270 s floor), Riva failure 503, no key 503, garbage 400;
+- quiz: stored + idempotent (one LLM call), requires recall (409; also 409 while running, 404 if missing), 503 leaves the session view identical, real `recall_quiz` path records `recall_quiz` rows and rejects garbage, 3-question parse;
+- add-gap: review due tomorrow, not today, idempotent;
+- `reflection_written`.
+
+`pytest tests/ -q` → **203 passed** (189 before). `npm run build` and `npm run lint` are clean.
+
+**Browser (isolated copy, 127.0.0.1:8010 + :5180):**
+- Mic: headless Chrome has no microphone. I generated speech with macOS `say` → ffmpeg webm, served it locally, and overrode `getUserMedia` with a WebAudio stream of that clip, so the real MediaRecorder → upload → **real Riva** path ran. The recording state showed the red dot, `REC 00:06 / 03:00`, STOP and discard, and SAVE was disabled. After STOP it showed TRANSCRIBING…, then "Typed first: two pointers on a sorted array. Move the side…" was appended after the typed text (127 chars ✓). The too-short (1 s) client message works. With the backend restarted without keys, the 503 line showed and typing + save still worked. I also ran a real `curl` of the clip (7 s → correct text) and a 1 s clip (400). No `gk-dictation-*` temp files were left and the copy has 0 recordings rows.
+- Quiz: first real call failed. Gemini 504'd after about 5 min, then the NVIDIA fallback cut off at max_tokens=500, so it returned 503 and stored nothing. I raised the budget and timeout, then got **real quizzes** from the END sheet (sqrt(d) attention recall) and from a session-list row (two-pointer recall). ADD GAP created review 1 due 2026-12-04. "Quiz unavailable right now" showed with the backend running without keys. I also fixed the sheet's auto-close racing the QUIZ ME click.
+- Close dialog: seen with one running session, one uncounted session and no reflection: NOT CLEAN 2/4, three warnings, the grace-day consequence. END SESSION updated the warnings ("2 sessions uncounted") and Today showed the idle timer after KEEP WORKING. ADD RECALL scrolled to sessions. WRITE REFLECTION opened End of Day with its form. **Not verified live:**
+  - the reviews-due warning (no review was due in the copy);
+  - the clean and no-grace consequence branches;
+  - actually pressing CLOSE THE FILE. I didn't close the copy's day, so I wouldn't change state for later testing; the close call itself is unchanged.
+
+**Cleanup:** I deleted my test sessions 6–11 from the copy. Left behind:
+- review 1 + its "QUIZ GAP — Why sqrt(d)…" reflection task, due 2026-12-04 (there's no delete API);
+- the llm_calls audit rows.
+
+Session 1 wasn't mine. A quiz on it failed with 503 and it wasn't changed.
+
+## 2026-12-03 — Targets removed (owner request)
+- Owner: "there is no max time, I just wanna measure what time I give to each." Removed every per-area target from the UI: Today header (`Xh today`, no `/ 6h 34m`), Today-by-area bars (scale to the day's biggest area, show time + share of the day), Week header (total only — no `/ 46h`, no pace), Week hours-per-area (no target tick, no pace marker, no "behind pace", no editable target; shows hours + share of the week).
+- Kept: the "Still working?" idle check (it catches forgotten breaks, it doesn't cap time); the active-share 60% line (a ratio, not a time limit) — flag if the owner wants that gone too.
+- Backend untouched: `weekly_targets` table and the target/pace fields still exist in the API, simply unused by the UI, so targets can come back later without a migration.
+- Verified in the browser on the isolated copy: Today header "1m today", bars "Research 1m · 100%"; Week "7.8h this week", rows like "Research 4.5h · 58% of the week". Build + lint clean.
+- Follow-up: owner chose to keep the share % on Week only; Today's bars show time only (e.g. 'Research 1m'). Verified in browser.
+
+## 2026-12-03 — Step 4 review (orchestrator)
+- Reviewed the step-4 agent's work (recall mic via `/api/transcribe`, Quiz me via `/api/sessions/{id}/quiz` + `/quiz/gap`, close-of-day dialog rewritten around the clean-day conditions). Suite 203 passed; build + lint clean.
+- Fixed: the close dialog still showed "counted / target" — now counted time only, matching the owner's no-targets decision.
+- Verified in browser: close dialog shows counted time, 4 conditions with ✓/✗, the missing-reflection warning with WRITE REFLECTION, and the grace-day consequence ("spends this week's grace day — the streak holds at 2"). Did NOT press CLOSE THE FILE on the copy.
+- Note: the agent's quiz call uses a 45 s timeout / 1200 tokens (first live call: Gemini timed out, NVIDIA fallback truncated at 500 tokens). Only the optional quiz uses these; evaluator paths unchanged.

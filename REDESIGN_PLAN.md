@@ -1,6 +1,6 @@
 # Redesign plan: time tracker + learning habits (replaces the LLM gate)
 
-Status: **awaiting owner approval** (2026-12-03). Nothing below is built yet.
+Status: **built** on branch `redesign/time-tracker` (2026-12-03). Changes after approval: per-area targets/pace removed from the UI (owner), Record kept as its own optional tab, review opens Saturday. See SESSION_LOG.md.
 
 ## What's wrong today (seen live on an isolated copy, 2026-12-03)
 - The top of Today is a big streak card full of zeros. The thing you actually do every day — start a timer — isn't on the page at all; it's buried inside the "file an exhibit" gated flow.

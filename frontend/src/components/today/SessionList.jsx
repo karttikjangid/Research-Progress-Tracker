@@ -1,22 +1,24 @@
 import { useEffect, useState } from 'react'
 import { del, post } from '../../api'
 import RecallForm from './RecallForm'
+import { QuizButton, QuizView } from './Quiz'
 import { areaLabel, errMsg, hhmm, hm, modeLabel } from './lib'
 
 // Today's sessions, oldest first. Uncounted (ended, no recall) rows offer an
 // inline recall box; `deletable` rows get a two-click delete (first click arms
-// "CONFIRM?", which disarms itself after 4 s) — never a dialog.
+// "CONFIRM?", which disarms itself after 4 s) — never a dialog. Counted rows
+// offer QUIZ ME (step 4); a stored quiz shows inline under the row, collapsible.
 export default function SessionList({ sessions = [], minChars = 60, onChange }) {
   if (!sessions.length) {
     return (
-      <section className="s-card tv2-sessions" aria-label="Today's sessions">
+      <section className="s-card tv2-sessions" id="todays-sessions" aria-label="Today's sessions">
         <div className="tv2-h">TODAY’S SESSIONS</div>
         <p className="tv2-note">Nothing logged yet. Pick an area and a mode above and start the clock.</p>
       </section>
     )
   }
   return (
-    <section className="s-card tv2-sessions" aria-label="Today's sessions">
+    <section className="s-card tv2-sessions" id="todays-sessions" aria-label="Today's sessions">
       <div className="tv2-h">TODAY’S SESSIONS <span className="s-muted">· {sessions.length}</span></div>
       <ul className="tv2-slist">
         {sessions.map((s) => <SessionRow key={s.id} s={s} minChars={minChars} onChange={onChange} />)}
@@ -29,6 +31,7 @@ function SessionRow({ s, minChars, onChange }) {
   const [armed, setArmed] = useState(false)
   const [open, setOpen] = useState(false) // inline recall form
   const [show, setShow] = useState(false) // show recall / cold attempt text
+  const [quizOpen, setQuizOpen] = useState(false) // stored quiz, collapsible
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
 
@@ -80,6 +83,9 @@ function SessionRow({ s, minChars, onChange }) {
         </span>
         <span className="tv2-sact">
           {hasText && <button className="tv2-link" type="button" onClick={() => setShow((v) => !v)}>{show ? 'hide' : 'notes'}</button>}
+          {s.counted && (s.quiz
+            ? <button className="tv2-link" type="button" aria-expanded={quizOpen} onClick={() => setQuizOpen((v) => !v)}>quiz {quizOpen ? '▴' : '▾'}</button>
+            : <QuizButton sessionId={s.id} onQuiz={() => { setQuizOpen(true); onChange() }} />)}
           {s.deletable && (
             <button className={`s-mini-btn${armed ? ' dk-f' : ''}`} type="button" disabled={busy} onClick={remove}
               aria-label={armed ? 'Confirm delete' : 'Delete session'}>{armed ? 'CONFIRM?' : 'DELETE'}</button>
@@ -92,6 +98,7 @@ function SessionRow({ s, minChars, onChange }) {
           {s.recall && <p><b>Recall:</b> {s.recall}</p>}
         </div>
       )}
+      {quizOpen && s.quiz && <QuizView sessionId={s.id} quiz={s.quiz} onUpdated={onChange} />}
       {open && !s.counted && !s.running && (
         <div className="tv2-sform">
           <RecallForm minChars={minChars} busy={busy} error={err} onSave={saveRecall} rows={3} autoFocus />

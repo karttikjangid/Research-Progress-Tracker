@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
 import { get, post } from './api'
 import { headerDate } from './format'
+import { hm } from './components/today/lib'
 import TodayV2 from './TodayV2'
 import Week from './Week'
 import Record from './Record'
@@ -23,6 +24,8 @@ export default function App() {
   const [streak, setStreak] = useState(null)
   const [closed, setClosed] = useState(false)
   const [modal, setModal] = useState(false)
+  const [refreshToken, setRefreshToken] = useState(0) // see TodayV2
+  const closeModal = () => { setModal(false); setRefreshToken((n) => n + 1) }
 
   // closed_today is backend truth (today's day_log row exists) — without
   // this, `closed` only ever flipped true from a live confirm-close click in
@@ -35,9 +38,14 @@ export default function App() {
 
   const Active = SCREENS[screen]
   const goToToday = (anchor) => {
-    setModal(false)
+    closeModal()
     setScreen('today')
-    window.setTimeout(() => document.getElementById(anchor)?.scrollIntoView({ behavior: 'smooth', block: 'center' }), 250)
+    window.setTimeout(() => {
+      const el = document.getElementById(anchor)
+      // End of day is collapsed by default — open it so the reflection form is there.
+      if (anchor === 'end-of-day') el?.querySelector('.tv2-eod-toggle[aria-expanded="false"]')?.click()
+      el?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    }, 250)
   }
 
   return (
@@ -65,7 +73,7 @@ export default function App() {
         <motion.div key={screen}
           initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -8 }}
           transition={{ duration: .2, ease: 'easeOut' }}>
-          <Active closed={closed} streak={streak} onStreakChange={loadStreak} />
+          <Active closed={closed} streak={streak} onStreakChange={loadStreak} refreshToken={refreshToken} />
         </motion.div>
       </AnimatePresence>
 
@@ -74,7 +82,7 @@ export default function App() {
           <CloseFileController key="closefile"
             closed={closed}
             onClosed={() => { setClosed(true); loadStreak() }}
-            onDismiss={() => setModal(false)}
+            onDismiss={closeModal}
             onNavigate={goToToday}
           />
         )}
@@ -84,85 +92,77 @@ export default function App() {
   )
 }
 
-// Loads today's tasks to build the close-of-day summary, then runs the real
-// POST /api/day/close. Two states: confirm (with the verdict summary + real
-// consequence) and the closed acknowledgement.
+// Close of day (step 4 rewrite, 2026-12-03). Built from GET /api/today: counted
+// counted time (no target), the four clean-day conditions, and the loose ends that would
+// change the verdict — each with a direct fix. Then POST /api/day/close.
+// Old gated exhibits/carry-forward no longer appear here (Archive → Old Today).
 function CloseFileController({ closed, onClosed, onDismiss, onNavigate }) {
-  const [tasks, setTasks] = useState(null)
+  const [day, setDay] = useState(null)
   const [result, setResult] = useState(null) // day/close response
   const [err, setErr] = useState('')
-  const [openSession, setOpenSession] = useState(null)
-  const [tastelog, setTastelog] = useState(undefined) // undefined=loading, null=none
   const [working, setWorking] = useState('')
-  const [carried, setCarried] = useState(() => new Set())
 
-  useEffect(() => { get('/api/tasks').then(setTasks).catch((e) => setErr(e.message)) }, [])
-  // A session left running through close() never gets an ended_at today, so
-  // it can't count toward timer_honored — closing is final and never
-  // retroactively fixed once the streak snapshot is taken. Surfaced here so
-  // it isn't a silent, easy-to-miss way to lose a streak day.
-  useEffect(() => { get('/api/sessions/current').then(setOpenSession).catch(() => {}) }, [])
-  // The end-of-day consolidation (tastelog) — null when none written yet. Only
-  // a missing-warning trigger when the day actually had a session, matching the
-  // backend's own TASTELOG-MISSING rule (_close_line, main.py).
-  useEffect(() => { get('/api/tastelog').then(setTastelog).catch(() => setTastelog(null)) }, [])
+  const load = useCallback(() => get('/api/today').then(setDay).catch((e) => setErr(e.message)), [])
+  useEffect(() => { load() }, [load])
 
-  const gated = (tasks?.tasks || []).filter((t) => t.type === 'gated')
-  const ticksDone = (tasks?.tasks || []).filter((t) => t.type === 'simple' && t.status === 'done').length
-  const ticksTotal = (tasks?.tasks || []).filter((t) => t.type === 'simple').length
-  const broken = gated.some((t) => t.status === 'failed_final')
+  const running = day?.current || null
+  const uncounted = (day?.sessions || []).filter((s) => !s.running && !s.counted && s.area && !s.aborted)
+  const clean = day?.clean_day
+  const streakN = day?.streak?.current_streak ?? 0
+  const missing = (clean?.conditions || []).filter((c) => !c.met)
+  const hadSessions = (day?.sessions || []).length > 0
 
-  const VMAP = {
-    passed: { verdict: 'PASS', tone: 'dk-p' },
-    failed_final: { verdict: 'FAIL', tone: 'dk-f' },
-    failed_once: { verdict: 'FAIL (RETRY LEFT)', tone: 'dk-f' },
-    open: { verdict: 'OPEN — FILED AS-IS', tone: '' },
-  }
-  const carryForward = (task) => {
-    if (carried.has(task.id)) return
-    // Immediate feedback matters here, and the backend operation is
-    // idempotent. Revert the label only if the request actually fails.
-    setCarried((prev) => new Set([...prev, task.id])); setErr('')
-    post(`/api/tasks/${task.id}/carry-forward`, {})
-      .catch((e) => {
-        setCarried((prev) => { const next = new Set(prev); next.delete(task.id); return next })
-        setErr(e.message)
-      })
-  }
-  const endOpenSession = () => {
-    if (!openSession) return
+  const endRunning = () => {
+    if (!running) return
     setWorking('session'); setErr('')
-    post(`/api/sessions/${openSession.id}/end`)
-      .then(() => setOpenSession(null))
+    post(`/api/sessions/${running.id}/end`)
+      .then(load)
       .catch((e) => setErr(e.message))
       .finally(() => setWorking(''))
   }
 
-  const rows = gated.map((t, i) => ({
-    label: `EXHIBIT ${String.fromCharCode(65 + i)} — ${t.title}`,
-    ...(VMAP[t.status] || { verdict: t.status.toUpperCase(), tone: '' }),
-    ...(t.status === 'open' || t.status === 'failed_once' ? {
-      actionLabel: carried.has(t.id) ? 'READY TOMORROW' : 'CARRY FORWARD',
-      actionBusy: carried.has(t.id),
-      onAction: () => carryForward(t),
-    } : {}),
-  }))
-
-  const streakNum = result?.current_streak
-  const consequence = broken
-    ? `A gated exhibit stands at FAIL. Closing the file records today as BROKEN${streakNum != null ? '' : ' and returns the streak to nought'}. Closing is deliberate and final — the examiner does not reopen files.`
-    : 'Closing files today’s record and pings the log. Open exhibits are filed as-is. Closing is deliberate and final — the examiner does not reopen files.'
-  // Close-time warnings, coldest-consequence first: a running session can cost
-  // a streak day (unrecoverable once closed); the others make the filed record
-  // read incomplete. Wording mirrors the exact flags the day's own summary line
-  // uses ("verbal MISSED", "TASTELOG MISSING") so the warning and the result
-  // speak the same language.
   const warnings = [
-    openSession &&
-      `A ${openSession.kind.replace('_', ' ')} session is still running. It won't count toward today's honored-timer condition unless you end it before closing.`,
-    tasks?.had_session_today && tastelog === null &&
-      'No end-of-day consolidation is written. The file will read TASTELOG MISSING.',
+    running && `A session is still ${running.paused ? 'paused' : 'running'} (${hm(running.working_minutes)} so far). Closing won't count it. If you END it here it stays uncounted until you add its recall.`,
+    uncounted.length > 0 && `${uncounted.length} session${uncounted.length === 1 ? '' : 's'} uncounted (${hm(uncounted.reduce((a, s) => a + s.working_minutes, 0))}) — no recall note yet.`,
+    day?.reviews_due > 0 && `${day.reviews_due} review${day.reviews_due === 1 ? '' : 's'} due — the queue isn't clear.`,
+    day && hadSessions && !day.reflection_written && 'No end-of-day reflection written. The file will read TASTELOG MISSING.',
   ].filter(Boolean)
+
+  const resolveActions = [
+    running && { label: 'END SESSION', busy: working === 'session', onClick: endRunning },
+    uncounted.length > 0 && { label: 'ADD RECALL', onClick: () => onNavigate('todays-sessions') },
+    day?.reviews_due > 0 && { label: `DO ${day.reviews_due} REVIEW${day.reviews_due === 1 ? '' : 'S'}`, onClick: () => onNavigate('learning-reviews') },
+    day && hadSessions && !day.reflection_written && { label: 'WRITE REFLECTION', onClick: () => onNavigate('end-of-day') },
+  ].filter(Boolean)
+
+  let consequence = ''
+  if (clean?.provisional) {
+    consequence = `Clean day. Closing files it and the streak goes to ${streakN + 1}.`
+  } else if (clean) {
+    const why = missing.map((c) => c.label.toLowerCase()).join('; ')
+    consequence = clean.grace_available
+      ? `Not a clean day (missing: ${why}). Closing now spends this week's grace day — the streak holds at ${streakN}.`
+      : `Not a clean day (missing: ${why}). This week's grace day is already spent, so closing now breaks the streak: ${streakN} → 0.`
+  }
+
+  const summary = day && (
+    <div className="tv2-close-sum">
+      <div className="tv2-close-total">
+        <span>COUNTED TODAY</span>
+        <span><b>{hm(day.total_minutes)}</b></span>
+      </div>
+      {clean.conditions.map((c) => (
+        <div className={`tv2-close-cond${c.met ? ' met' : ''}`} key={c.key}>
+          <span className="mk" aria-label={c.met ? 'met' : 'not met'}>{c.met ? '✓' : '✗'}</span>
+          <span>{c.label}</span>
+          <span className="dt">{c.detail}</span>
+        </div>
+      ))}
+      <p className={`tv2-close-verdict ${clean.provisional ? 'ok' : 'no'}`}>
+        {clean.provisional ? 'CLEAN DAY — 4 / 4' : `NOT CLEAN — ${clean.conditions.length - missing.length} / ${clean.conditions.length}`}
+      </p>
+    </div>
+  )
 
   const closedNote = result
     ? `${result.summary_line}<br>${result.already_closed ? 'Already closed earlier today.' : (result.pinged ? 'Filed and pinged.' : 'Filed to the local log.')} The ledger reopens at 00:00.`
@@ -171,20 +171,13 @@ function CloseFileController({ closed, onClosed, onDismiss, onNavigate }) {
   const confirmClose = () => {
     post('/api/day/close').then((r) => { setResult(r); onClosed() }).catch((e) => setErr(e.message))
   }
-  const resolveActions = [
-    openSession && { label: 'END RUNNING SESSION', busy: working === 'session', onClick: endOpenSession },
-    tasks?.reviews_due > 0 && { label: `DO ${tasks.reviews_due} REVIEW${tasks.reviews_due === 1 ? '' : 'S'}`, onClick: () => onNavigate('learning-reviews') },
-    tasks?.had_session_today && tastelog === null && { label: 'WRITE REFLECTION', onClick: () => onNavigate('end-of-day') },
-  ].filter(Boolean)
 
   return (
     <CloseFileModal
       closed={closed || !!result}
-      loading={!tasks && !err}
+      loading={!day && !err}
       error={err}
-      rows={rows}
-      tickCount={ticksDone}
-      tickTotal={ticksTotal}
+      summary={summary}
       warnings={warnings}
       resolveActions={resolveActions}
       consequence={consequence}

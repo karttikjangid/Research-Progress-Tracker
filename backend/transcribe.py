@@ -215,8 +215,10 @@ def _offline_recognize(data: bytes, config):
     raise RuntimeError(last or "Riva ASR failed")
 
 
-def transcribe(path: str) -> str:
-    global last_gaps
+def _recognize(path: str) -> str:
+    """ffmpeg → 16 kHz mono WAV → Riva → joined transcript. The temp WAV is
+    always deleted. Shared by transcribe() (recordings) and transcribe_short()
+    (the recall-note mic)."""
     import riva.client
     wav = _to_riva_wav(path)
     try:
@@ -242,5 +244,18 @@ def transcribe(path: str) -> str:
     # run on the original audio rather than from segment gaps.
     texts = [res.alternatives[0].transcript.strip()
              for res in response.results if res.alternatives]
-    last_gaps = detect_silences(path)
     return " ".join(t for t in texts if t).strip()
+
+
+def transcribe(path: str) -> str:
+    global last_gaps
+    text = _recognize(path)
+    last_gaps = detect_silences(path)
+    return text
+
+
+def transcribe_short(path: str) -> str:
+    """Dictation for a recall note (POST /api/transcribe): same conversion and
+    Riva call, but no silence analysis — nothing downstream audits it, and it
+    must not touch last_gaps (that belongs to the recordings pipeline)."""
+    return _recognize(path)

@@ -14,7 +14,7 @@ import './today-v2.css'
 // feeds the whole screen. It is refetched after every mutation, every 15 s
 // while a session is open (so the server's lazy idle rule is reflected), and
 // whenever the tab regains focus (closed-laptop / other-tab recovery).
-export default function TodayV2({ closed, onStreakChange }) {
+export default function TodayV2({ closed, onStreakChange, refreshToken = 0 }) {
   const [data, setData] = useState(null)
   const [fetchedAt, setFetchedAt] = useState(0)
   const [err, setErr] = useState('')
@@ -24,7 +24,9 @@ export default function TodayV2({ closed, onStreakChange }) {
     .catch((e) => setErr(errMsg(e))), [])
   const refresh = useCallback(() => { load(); onStreakChange?.() }, [load, onStreakChange])
 
-  useEffect(() => { load() }, [load])
+  // refreshToken: bumped by App when the close-of-day dialog changed state
+  // (e.g. ended the running session) so Today never shows a stale timer.
+  useEffect(() => { load() }, [load, refreshToken])
 
   const open = !!data?.current
   useEffect(() => {
