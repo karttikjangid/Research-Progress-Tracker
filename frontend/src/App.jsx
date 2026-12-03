@@ -2,15 +2,16 @@ import { useCallback, useEffect, useState } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
 import { get, post } from './api'
 import { headerDate } from './format'
-import Today from './Today'
+import TodayV2 from './TodayV2'
+import Week from './Week'
 import Record from './Record'
-import History from './History'
-import Roadmap from './Roadmap'
-import Habits from './Habits'
+import Archive from './Archive'
 import CloseFileModal from './components/CloseFileModal'
 
-const SCREENS = { today: Today, record: Record, history: History, roadmap: Roadmap, habits: Habits }
-const TABS = [['today', 'TODAY'], ['record', 'RECORD'], ['history', 'HISTORY'], ['roadmap', 'ROADMAP'], ['habits', 'HABITS']]
+// 2026-12-03 redesign: Today/Week are the daily screens; Record stays as an
+// optional tool; the pre-redesign screens live under Archive, untouched.
+const SCREENS = { today: TodayV2, week: Week, record: Record, archive: Archive }
+const TABS = [['today', 'TODAY'], ['week', 'WEEK'], ['record', 'RECORD'], ['archive', 'ARCHIVE']]
 
 // PHASE 2 — the Evidence File shell, wired. Week theme and streak come from the
 // backend; CLOSE THE FILE runs the real day-close. Wordmark renamed from the
@@ -156,14 +157,9 @@ function CloseFileController({ closed, onClosed, onDismiss, onNavigate }) {
   // read incomplete. Wording mirrors the exact flags the day's own summary line
   // uses ("verbal MISSED", "TASTELOG MISSING") so the warning and the result
   // speak the same language.
-  const verbal = tasks?.verbal
   const warnings = [
     openSession &&
       `A ${openSession.kind.replace('_', ' ')} session is still running. It won't count toward today's honored-timer condition unless you end it before closing.`,
-    verbal && !verbal.recorded &&
-      'No verbal drill on record today. The file will read verbal MISSED.',
-    verbal && verbal.recorded && !verbal.done &&
-      "The verbal drill's audit is unread. Until it's read, the file reads verbal MISSED.",
     tasks?.had_session_today && tastelog === null &&
       'No end-of-day consolidation is written. The file will read TASTELOG MISSING.',
   ].filter(Boolean)

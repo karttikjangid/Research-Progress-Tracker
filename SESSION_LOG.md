@@ -1363,3 +1363,9 @@ it doesn't break the streak — the streak only sees days that have a day_log ro
 ## 2026-12-03 — Step 1 review (orchestrator)
 - Reviewed the backend agent's diff; full suite green; walked a session lifecycle by curl on the isolated copy (start → 409 with open_session → pause → checkin-while-paused 409 → resume → end → recall <60 chars 422 → recall ok → counted → delete).
 - Fixed the gap the agent flagged: days with zero activity were never closed, so skipping a day didn't touch the streak. `_catch_up` now closes every calendar day from the first area-tagged work session up to yesterday; an empty day is non-clean (spends grace, then breaks the streak). Pre-tracker days are untouched (no retroactive rewrite). `/api/today` also runs catch-up once per date so a server left running past midnight still closes yesterday. Test: `test_empty_days_after_tracker_start_close_as_not_clean`. Suite: 188 passed.
+
+## 2026-12-03 — Frontend scaffold (orchestrator)
+- Tabs are now TODAY · WEEK · RECORD · ARCHIVE. TodayV2.jsx / Week.jsx are stubs owned by the step-2 agents; Archive.jsx hosts the untouched pre-redesign screens (History, old Today/exhibits, Roadmap, Protocol) as sub-tabs.
+- api.js: added `patch`, `del`; thrown errors now carry `status` and `body` (needed for the session-start 409's `open_session`).
+- Close-the-file modal no longer warns about the verbal drill (recording is optional).
+- Verified: build + lint clean; clicked every tab and archive sub-tab in the browser on the isolated copy — all render.

@@ -7,6 +7,8 @@ async function handle(res) {
   const body = await res.json().catch(() => ({}))
   if (!res.ok) {
     const err = new Error(body.detail || `HTTP ${res.status}`)
+    err.status = res.status
+    err.body = body // e.g. 409 on session start carries { open_session }
     const rid = res.headers.get('X-Recording-Id')
     if (rid) err.recordingId = Number(rid)
     throw err
@@ -32,3 +34,12 @@ export const put = (url, data) =>
 
 export const postForm = (url, formData) =>
   fetch(url, { method: 'POST', body: formData }).then(handle)
+
+export const patch = (url, data) =>
+  fetch(url, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(data),
+  }).then(handle)
+
+export const del = (url) => fetch(url, { method: 'DELETE' }).then(handle)
