@@ -14,3 +14,6 @@ logs/
 .claude/
 graphify-out/
 assets/
+# Personal roadmap: kept out of the public repo. On Render it is a Secret File
+# (/etc/secrets/roadmap.json, read via ROADMAP_PATH).
+roadmap.json

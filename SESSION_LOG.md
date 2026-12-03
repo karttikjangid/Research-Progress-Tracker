@@ -1458,3 +1458,9 @@ Reviewer found 3 important + 4 minor defects (no boot/migration failures; migrat
 7. Today's `load()` has a sequence guard so a stale poll can't overwrite newer state. (The close-dialog "streak N+1" note is moot: that text is hidden once the day is closed.)
 Not changed (noted): sessions crossing midnight count toward their start date; checkpoint edits after a filed review aren't locked (REOPEN exists).
 Tests added: overlapping-pause union, resume closes all, yesterday-pending lifecycle, out-of-range week, atomic migration. Suite: 208 passed. Build + lint clean.
+
+## 2026-12-03 — Deploy prep
+- Pre-deploy backup of the LIVE Supabase replica (owner ran backups/b.sh after restoring the paused Supabase project — it returned HTTP 540 while paused): backups/supabase-pre-deploy-2026-12-03/gatekeeper.db (schema 22, 76 tasks, 29 sessions, 28 day_log).
+- Migrations 023–028 applied to a copy of that production DB: clean 22→28; /api/today, week, streak, history, roadmap, tasks, streak/today, protocol, habits all 200; tasks intact.
+- Owner chose to keep the personal roadmap private (repo is public). The new roadmap.json was stripped from the unpushed local commits (filter-branch on 4d33f7f..main — never pushed, so no published history was rewritten); verified the only roadmap.json left in unpushed history is the July one already public on origin/main. roadmap.json is now gitignored; Dockerfile no longer copies it; render.yaml sets ROADMAP_PATH=/etc/secrets/roadmap.json (Render Secret File). Missing file → the Roadmap page shows "no roadmap on file", nothing breaks.
+- Note: the owner's .env line 1 is a bare NVIDIA key with no NAME= (the app's loader skips it); it was printed in the session by the first backup attempt — rotation suggested.

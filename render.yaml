@@ -22,6 +22,10 @@ services:
         value: ap-southeast-1
       - key: EVAL_MODEL
         value: nvidia/nemotron-3-ultra-550b-a55b
+      # The roadmap is personal and not in the repo: add it in the dashboard as
+      # a Secret File named roadmap.json (Render mounts it in /etc/secrets/).
+      - key: ROADMAP_PATH
+        value: /etc/secrets/roadmap.json
       # secrets — set these in the dashboard (never committed)
       - key: GATEKEEPER_PASSWORD
         sync: false

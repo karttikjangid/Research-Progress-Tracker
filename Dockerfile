@@ -24,7 +24,9 @@ COPY backend/ backend/
 COPY prompts/ prompts/
 COPY week.yaml week.yaml
 # Read at runtime by /api/roadmap and /api/protocol (ROOT = /app).
-COPY roadmap.json Daily_protocol.json ./
+COPY Daily_protocol.json ./
+# roadmap.json is private (gitignored): Render mounts it as a Secret File at
+# /etc/secrets/roadmap.json and ROADMAP_PATH points there. Missing → empty roadmap.
 COPY litestream.yml entrypoint.sh ./
 RUN chmod +x entrypoint.sh
 COPY --from=web /web/dist frontend/dist
