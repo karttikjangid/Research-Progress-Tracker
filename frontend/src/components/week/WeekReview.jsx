@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { post } from '../../api'
+import { del, post } from '../../api'
 import { StatusToggle } from './Checkpoints'
 import { dayMonth, errText } from './fmt'
 
@@ -28,9 +28,28 @@ export default function WeekReview({ data, open, onToggle, onChanged }) {
       .finally(() => setBusy(false))
   }
   const startEdit = () => { setNotes(review.notes); setErr(null); setEditing(true) }
+  // Reopen a filed review (e.g. a checkpoint was marked wrongly). Two clicks,
+  // no dialog: the first arms it.
+  const [armed, setArmed] = useState(false)
+  const reopen = () => {
+    if (!armed) { setArmed(true); window.setTimeout(() => setArmed(false), 4000); return }
+    setBusy(true); setErr(null)
+    del(`/api/week/review/${data.week_start}`)
+      .then(() => { setArmed(false); onChanged() })
+      .catch((e2) => setErr({ msg: errText(e2), open: [] }))
+      .finally(() => setBusy(false))
+  }
+  // The server only accepts a review from the week's Saturday onward.
+  const opensOn = (() => {
+    const d = new Date(`${data.week_start}T00:00:00`); d.setDate(d.getDate() + 5)
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+  })()
+  const todayIso = (() => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}` })()
+  const notYet = !review.done && todayIso < opensOn
 
   const status = review.done
     ? `FILED ${dayMonth(review.completed_at.slice(0, 10)).toUpperCase()}`
+    : notYet ? `OPENS SAT ${dayMonth(opensOn).toUpperCase()}`
     : openCps.length ? `${openCps.length} CHECKPOINT${openCps.length === 1 ? '' : 'S'} STILL OPEN` : 'READY TO FILE'
 
   return (
@@ -47,7 +66,10 @@ export default function WeekReview({ data, open, onToggle, onChanged }) {
             <div>
               <div className="s-lab">WHAT I'LL CHANGE NEXT WEEK — filed {dayMonth(review.completed_at.slice(0, 10))}</div>
               <p className="wk-review-notes">{review.notes}</p>
-              <button type="button" className="s-mini-btn" onClick={startEdit}>EDIT NOTES</button>
+              <button type="button" className="s-mini-btn" onClick={startEdit}>EDIT NOTES</button>{' '}
+              <button type="button" className="s-mini-btn" onClick={reopen} disabled={busy}>
+                {armed ? 'CONFIRM REOPEN?' : 'REOPEN REVIEW'}
+              </button>
             </div>
           ) : (
             <form onSubmit={submit}>

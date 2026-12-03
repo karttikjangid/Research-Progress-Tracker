@@ -611,3 +611,19 @@ def test_empty_days_after_tracker_start_close_as_not_clean(client, monkeypatch):
     assert "2026-11-04" not in rows          # today is never auto-closed
     assert not rows["2026-11-02"].streak_day
     assert "2026-10-31" not in rows          # pre-tracker days untouched
+
+
+def test_review_opens_saturday_and_can_be_reopened(client, app):
+    ws = "2026-11-30"
+    notes = "Book the contest slot earlier; fewer, sharper checkpoints."
+    at_time(app, "2026-12-03T06:30:00+00:00")              # Thursday
+    client.get("/api/week")                                 # seeds placeholders
+    for c in client.get("/api/week").json()["checkpoints"]:
+        client.patch(f"/api/checkpoints/{c['id']}", json={"status": "done"})
+    r = client.post("/api/week/review", json={"week_start": ws, "notes": notes})
+    assert r.status_code == 409 and "Saturday" in r.json()["detail"]
+    at_time(app, "2026-12-05T06:30:00+00:00")              # Saturday
+    assert client.post("/api/week/review", json={"week_start": ws, "notes": notes}).status_code == 200
+    assert client.delete(f"/api/week/review/{ws}").status_code == 200
+    assert client.get(f"/api/week?start={ws}").json()["review"]["done"] is False
+    assert client.delete(f"/api/week/review/{ws}").status_code == 404

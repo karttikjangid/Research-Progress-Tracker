@@ -1789,6 +1789,10 @@ def _habits_for_dates(s, dates: list[str]) -> dict[str, list[dict]]:
     pauses = _pauses_by_session(s, [w.id for w in sess_all])
     reviews = s.query(Review).filter(Review.due_date <= hi).all()
     mistakes = s.query(Mistake).filter(Mistake.date >= lo, Mistake.date <= hi).all()
+    # Days before the first area-tagged session predate the tracker: show them
+    # as n/a rather than a wall of misses (2026-12-03, orchestrator review).
+    started = (s.query(func.min(WorkSession.date))
+               .filter(WorkSession.area.isnot(None)).scalar()) or tdy
     out = {}
     for d in dates:
         if d > tdy:
@@ -1825,6 +1829,10 @@ def _habits_for_dates(s, dates: list[str]) -> dict[str, list[dict]]:
             {"key": "mistakes_logged", "status": "info",
              "detail": f"{n_mist} logged", "count": n_mist},
         ]
+        if d < started:  # session-based habits didn't exist yet that day
+            for r in rows:
+                if r["key"] in ("recall_notes", "cold_attempt", "deep_block"):
+                    r["status"], r["detail"] = "n/a", "before tracking started"
         for r in rows:
             r["label"] = HABIT_LABELS[r["key"]]
             r["required"] = r["key"] in REQUIRED_HABITS
@@ -2632,6 +2640,11 @@ def week_review(body: WeekReviewIn, s=Depends(db)):
     """Sunday review: every checkpoint of the week must be marked (non-open).
     Re-submitting updates the notes (completed_at keeps the first stamp)."""
     ws = _week_start(_norm_date(body.week_start, "week_start"))
+    # A week can only be judged once it's nearly over (Saturday onward) —
+    # otherwise a mid-week review stamps MISSED on a week still in progress.
+    opens = (dt.date.fromisoformat(ws) + dt.timedelta(days=5)).isoformat()
+    if today() < opens:
+        raise HTTPException(409, f"the review for this week opens on Saturday ({opens})")
     still_open = (s.query(Checkpoint)
                   .filter(Checkpoint.week_start == ws, Checkpoint.status == "open")
                   .order_by(Checkpoint.id).all())
@@ -2647,6 +2660,18 @@ def week_review(body: WeekReviewIn, s=Depends(db)):
         s.add(row)
     s.commit()
     return {"week_start": ws, "completed_at": row.completed_at, "notes": row.notes}
+
+
+@app.delete("/api/week/review/{week_start}")
+def reopen_week_review(week_start: str, s=Depends(db)):
+    """Reopen a filed review (e.g. a checkpoint was marked wrongly)."""
+    ws = _week_start(_norm_date(week_start, "week_start"))
+    row = s.get(WeekReview, ws)
+    if not row:
+        raise HTTPException(404, "no review filed for that week")
+    s.delete(row)
+    s.commit()
+    return {"week_start": ws, "reopened": True}
 
 
 class MistakeIn(BaseModel):

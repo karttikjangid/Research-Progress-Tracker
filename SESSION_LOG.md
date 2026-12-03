@@ -1369,3 +1369,13 @@ it doesn't break the streak — the streak only sees days that have a day_log ro
 - api.js: added `patch`, `del`; thrown errors now carry `status` and `body` (needed for the session-start 409's `open_session`).
 - Close-the-file modal no longer warns about the verbal drill (recording is optional).
 - Verified: build + lint clean; clicked every tab and archive sub-tab in the browser on the isolated copy — all render.
+
+## 2026-12-03 — Step 2: Today + Week screens (agents, reviewed by orchestrator)
+- Today (agent, commit 300ea81) and Week (agent, cherry-picked as 8c26ea0) built in separate worktrees on disjoint files; merged into `redesign/time-tracker`. Both agents walked every flow in the browser on the isolated copy; screenshots in scratchpad/shots/.
+- Agent design calls kept: END opens the recall sheet instead of stopping instantly (END & SAVE / LATER / KEEP WORKING, so a mis-click costs nothing); reviews reuse the existing ReviewCenter component; WEEK MET = done + ½·partial ≥ ⅔ of checkpoints.
+- Orchestrator verification: build + lint clean; started/paused/ended a real session with recall in the browser (counted, area bar updated); seeded 4 backdated sessions into the COPY db to check Week bars/pace/active share with real widths — correct.
+- Fixes from that review (backend + WeekReview.jsx):
+  - A week review could be filed mid-week, stamping MISSED on a week in progress. Reviews now open on the week's Saturday (409 before); panel shows "OPENS SAT <date>".
+  - No way to undo a filed review → `DELETE /api/week/review/{week_start}` + two-click REOPEN REVIEW button.
+  - Days before the first tracked session showed ✗ for session habits → now n/a ("before tracking started"); reviews_clear still computed.
+  - Test added: `test_review_opens_saturday_and_can_be_reopened`. Suite: 189 passed.
