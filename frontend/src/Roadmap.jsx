@@ -106,7 +106,7 @@ export default function Roadmap() {
     <>
       <header className="rm-hero">
         <div className="rm-hero-row">
-          <div className="rm-eyebrow">Case strategy · 90-day brief{meta.owner ? ` · ${meta.owner}` : ''}</div>
+          <div className="rm-eyebrow">Case strategy · {meta.label || "90-day brief"}{meta.owner ? ` · ${meta.owner}` : ''}</div>
           <div className="rm-hero-actions">
             <span className="rm-progress">{doneCount}/{allTickets.length} closed</span>
             {confirmReset ? (

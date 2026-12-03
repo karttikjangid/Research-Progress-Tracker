@@ -1433,3 +1433,10 @@ Session 1 wasn't mine. A quiz on it failed with 503 and it wasn't changed.
 - Fixed: the close dialog still showed "counted / target" — now counted time only, matching the owner's no-targets decision.
 - Verified in browser: close dialog shows counted time, 4 conditions with ✓/✗, the missing-reflection warning with WRITE REFLECTION, and the grace-day consequence ("spends this week's grace day — the streak holds at 2"). Did NOT press CLOSE THE FILE on the copy.
 - Note: the agent's quiz call uses a 45 s timeout / 1200 tokens (first live call: Gemini timed out, NVIDIA fallback truncated at 500 tokens). Only the optional quiz uses these; evaluator paths unchanged.
+
+## 2026-12-03 — New roadmap (owner's eight-week plan, 7 Dec 2026 – 31 Jan 2027)
+- `roadmap.json` rewritten from the owner's plan in the existing schema (no API/UI changes needed). Old plan kept as `roadmap-2026-07.json` (git mv, history preserved).
+- Phases: P Project "Bits, frames or tokens" (P1–P4 = the four two-week milestones; "done when" → code proof, the five hardest questions → reconstruction gates), M ML depth (M1–M8, one per week, deadline = that week's Saturday exit test), D DSA (D1–D9 topics in the plan's order, no per-topic dates because the plan gives none; D10 the eight Sunday contests), K Checkpoints (20 Dec, 3 Jan), F Fixed dates ("this week" items dated Sun 6 Dec; unverified dates flagged), N After week 8.
+- New ticket IDs deliberately avoid the old A/B/C prefixes: progress is stored per ticket ID in `roadmap_ticket`, so reusing A1/C1 would have shown old "done" marks on new items.
+- Meta: three tests as the standard of proof, the 46-hour week as the operating doctrine, checkpoint rules + stopped items as standing rules. Roadmap.jsx eyebrow now reads `meta.label` ("Eight-week roadmap") instead of a hard-coded "90-day brief".
+- Verified: 203 tests pass (roadmap tests use a fixture, not the real file); live local app at :5173 shows all 6 phases, 35 tickets, 0/35 closed.
